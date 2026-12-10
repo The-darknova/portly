@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X, Settings2, Check, Save, Terminal, Link2, Unlink } from "lucide-react";
 import { CliLinkStatus, PortlyConfig, Theme } from "../types";
 
@@ -10,7 +10,7 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   config: PortlyConfig;
-  onSave: (config: PortlyConfig) => Promise<void>;
+  onSave: (config: PortlyConfig) => Promise<boolean>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -26,18 +26,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [theme, setTheme] = useState<Theme>(config.theme);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [cliStatus, setCliStatus] = useState<CliLinkStatus | null>(null);
   const [isCliBusy, setIsCliBusy] = useState(false);
   const [cliError, setCliError] = useState<string | null>(null);
 
+  const latestConfigRef = useRef(config);
+  latestConfigRef.current = config;
+  const wasOpenRef = useRef(false);
+  const lastSyncedThemeRef = useRef<Theme>(config.theme);
+  const isThemeDirtyRef = useRef(false);
+
+  // Seed draft values once on the closed-to-open transition so background
+  // config polls never overwrite unsaved edits in the open modal.
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      const current = latestConfigRef.current;
+      setEditor(current.preferred_editor || "auto");
+      setTerminal(current.preferred_terminal || "auto");
+      setRefreshInterval(current.auto_refresh_secs);
+      setUseHttps(current.use_https);
+      setTheme(current.theme);
+      setSaveError(null);
+      setSaveSuccess(false);
+      lastSyncedThemeRef.current = current.theme;
+      isThemeDirtyRef.current = false;
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  // Keep the theme selector synced if the persisted theme changes externally
+  // while the modal is open and the user has not edited the theme field.
   useEffect(() => {
     if (!isOpen) return;
-    setEditor(config.preferred_editor || "auto");
-    setTerminal(config.preferred_terminal || "auto");
-    setRefreshInterval(config.auto_refresh_secs);
-    setUseHttps(config.use_https);
-    setTheme(config.theme);
-  }, [isOpen, config]);
+    if (config.theme !== lastSyncedThemeRef.current) {
+      lastSyncedThemeRef.current = config.theme;
+      if (!isThemeDirtyRef.current) {
+        setTheme(config.theme);
+      }
+    }
+  }, [isOpen, config.theme]);
 
   useEffect(() => {
     if (!isOpen || !isTauri) return;
@@ -95,20 +123,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSave = async () => {
     setIsSaving(true);
+    setSaveError(null);
     try {
-      await onSave({
-        ...config,
+      const saved = await onSave({
+        ...latestConfigRef.current,
         preferred_editor: editor === "auto" ? null : editor,
         preferred_terminal: terminal === "auto" ? null : terminal,
         auto_refresh_secs: refreshInterval,
         use_https: useHttps,
         theme,
       });
+      if (!saved) {
+        setSaveError("Failed to save preferences. Please try again.");
+        return;
+      }
+      isThemeDirtyRef.current = false;
+      lastSyncedThemeRef.current = theme;
       setSaveSuccess(true);
       setTimeout(() => {
         setSaveSuccess(false);
         onClose();
       }, 600);
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsSaving(false);
     }
@@ -143,7 +180,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <select
               id="settings-theme"
               value={theme}
-              onChange={(e) => setTheme(e.target.value as Theme)}
+              onChange={(e) => {
+                isThemeDirtyRef.current = true;
+                setTheme(e.target.value as Theme);
+              }}
               className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-900 dark:text-slate-200 focus:outline-none focus:border-indigo-500"
             >
               <option value="dark">Dark</option>
@@ -292,6 +332,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
         </div>
+
+        {saveError && (
+          <p className="pb-3 text-xs text-rose-600 dark:text-rose-400">{saveError}</p>
+        )}
 
         {/* Footer actions */}
         <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">

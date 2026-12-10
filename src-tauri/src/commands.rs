@@ -101,15 +101,23 @@ pub async fn save_config(config: portly_core::PortlyConfig) -> Result<(), String
 }
 
 #[tauri::command]
+pub async fn set_theme(theme: portly_core::Theme) -> Result<portly_core::PortlyConfig, String> {
+    tokio::task::spawn_blocking(move || portly_core::set_theme(theme).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn toggle_pin_port(port: u16) -> Result<Vec<u16>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut cfg = portly_core::load_config();
-        if let Some(pos) = cfg.pinned_ports.iter().position(|&p| p == port) {
-            cfg.pinned_ports.remove(pos);
-        } else {
-            cfg.pinned_ports.push(port);
-        }
-        portly_core::save_config(&cfg).map_err(|e| e.to_string())?;
+        let cfg = portly_core::update_config(|cfg| {
+            if let Some(pos) = cfg.pinned_ports.iter().position(|&p| p == port) {
+                cfg.pinned_ports.remove(pos);
+            } else {
+                cfg.pinned_ports.push(port);
+            }
+        })
+        .map_err(|e| e.to_string())?;
         Ok(cfg.pinned_ports)
     })
     .await

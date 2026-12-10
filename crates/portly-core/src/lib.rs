@@ -10,7 +10,9 @@ pub mod socket;
 pub use cli_link::{
     get_cli_link_status, install_cli_link, uninstall_cli_link, CliLinkState, CliLinkStatus,
 };
-pub use config::{get_config_path, load_config, save_config, PortlyConfig, Theme};
+pub use config::{
+    get_config_path, load_config, save_config, set_theme, update_config, PortlyConfig, Theme,
+};
 pub use error::CoreError;
 pub use process::ProcessInfo;
 pub use socket::{detect_port_conflicts, ListeningSocket, PortConflict, Protocol};
@@ -166,5 +168,43 @@ pinned_ports = [5173]
         let light_cfg: PortlyConfig =
             toml::from_str("theme = \"light\"").expect("Must deserialize explicit light theme");
         assert_eq!(light_cfg.theme, Theme::Light);
+    }
+
+    #[test]
+    fn test_update_config_at_preserves_other_fields() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "portly_test_config_{}_{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let initial = PortlyConfig {
+            preferred_editor: Some("zed".to_string()),
+            preferred_terminal: Some("ghostty".to_string()),
+            auto_refresh_secs: 5,
+            use_https: true,
+            pinned_ports: vec![3000, 5173],
+            theme: Theme::Dark,
+        };
+        let toml_str = toml::to_string_pretty(&initial).unwrap();
+        std::fs::write(&path, toml_str).unwrap();
+
+        let updated = config::update_config_at(&path, |cfg| {
+            cfg.theme = Theme::Light;
+        })
+        .expect("update_config_at should succeed");
+
+        assert_eq!(updated.theme, Theme::Light);
+        assert_eq!(updated.pinned_ports, vec![3000, 5173]);
+        assert_eq!(updated.preferred_editor, Some("zed".to_string()));
+        assert_eq!(updated.preferred_terminal, Some("ghostty".to_string()));
+        assert_eq!(updated.auto_refresh_secs, 5);
+        assert!(updated.use_https);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

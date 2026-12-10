@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Activity, AlertCircle, Moon, Settings, Sun } from "lucide-react";
 import { ListeningSocket, PortConflict, Protocol, PortlyConfig, Theme } from "./types";
 import { SearchBar } from "./components/SearchBar";
@@ -35,6 +35,18 @@ function applyDocumentTheme(theme: Theme): void {
   }
 }
 
+function areConfigsEqual(a: PortlyConfig, b: PortlyConfig): boolean {
+  return (
+    a.preferred_editor === b.preferred_editor &&
+    a.preferred_terminal === b.preferred_terminal &&
+    a.auto_refresh_secs === b.auto_refresh_secs &&
+    a.use_https === b.use_https &&
+    a.theme === b.theme &&
+    a.pinned_ports.length === b.pinned_ports.length &&
+    a.pinned_ports.every((port, idx) => port === b.pinned_ports[idx])
+  );
+}
+
 export const App: React.FC = () => {
   const [sockets, setSockets] = useState<ListeningSocket[]>([]);
   const [conflicts, setConflicts] = useState<PortConflict[]>([]);
@@ -52,6 +64,8 @@ export const App: React.FC = () => {
     pinned_ports: [],
     theme: getInitialTheme(),
   }));
+  const configGenerationRef = useRef(0);
+  const pendingConfigMutationsRef = useRef(0);
 
   useEffect(() => {
     applyDocumentTheme(config.theme);
@@ -60,6 +74,7 @@ export const App: React.FC = () => {
   const fetchSockets = useCallback(async () => {
     setIsRefreshing(true);
     setErrorMessage(null);
+    const fetchGeneration = configGenerationRef.current;
     try {
       if (isTauri) {
         const { invoke } = await import("@tauri-apps/api/core");
@@ -70,7 +85,18 @@ export const App: React.FC = () => {
         ]);
         setSockets(data);
         setConflicts(conflictData);
-        setConfig({ ...cfg, theme: normalizeTheme(cfg.theme) });
+        // Ignore stale get_config responses issued before a newer user config mutation
+        // or while a config save is still in flight.
+        if (
+          fetchGeneration === configGenerationRef.current &&
+          pendingConfigMutationsRef.current === 0
+        ) {
+          const normalizedCfg: PortlyConfig = {
+            ...cfg,
+            theme: normalizeTheme(cfg.theme),
+          };
+          setConfig((prev) => (areConfigsEqual(prev, normalizedCfg) ? prev : normalizedCfg));
+        }
       } else {
         // Fallback demo dataset for browser-only development previews
         setSockets([
@@ -152,38 +178,77 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fetchSockets, isSettingsOpen, query]);
 
-  const handleSaveConfig = async (newConfig: PortlyConfig) => {
+  const handleSaveConfig = async (newConfig: PortlyConfig): Promise<boolean> => {
     const normalized: PortlyConfig = {
       ...newConfig,
       theme: normalizeTheme(newConfig.theme),
     };
-    if (isTauri) {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("save_config", { config: normalized });
+    const mutationGen = ++configGenerationRef.current;
+    pendingConfigMutationsRef.current += 1;
+    try {
+      if (isTauri) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("save_config", { config: normalized });
+      }
+      if (mutationGen === configGenerationRef.current) {
+        setConfig((prev) => (areConfigsEqual(prev, normalized) ? prev : normalized));
+      }
+      setErrorMessage(null);
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(`Failed to save preferences: ${msg}`);
+      return false;
+    } finally {
+      pendingConfigMutationsRef.current = Math.max(0, pendingConfigMutationsRef.current - 1);
     }
-    setConfig(normalized);
   };
 
   const handleToggleTheme = async () => {
     const nextTheme: Theme = config.theme === "dark" ? "light" : "dark";
-    const updatedConfig: PortlyConfig = { ...config, theme: nextTheme };
-    setConfig(updatedConfig);
-    if (isTauri) {
-      try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("save_config", { config: updatedConfig });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setErrorMessage(`Failed to save theme preference: ${msg}`);
+    if (!isTauri) {
+      setConfig((prev) => ({
+        ...prev,
+        theme: prev.theme === "dark" ? "light" : "dark",
+      }));
+      return;
+    }
+
+    const mutationGen = ++configGenerationRef.current;
+    pendingConfigMutationsRef.current += 1;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const updated = await invoke<PortlyConfig>("set_theme", { theme: nextTheme });
+      if (mutationGen === configGenerationRef.current) {
+        const normalizedCfg: PortlyConfig = {
+          ...updated,
+          theme: normalizeTheme(updated.theme),
+        };
+        setConfig((prev) => (areConfigsEqual(prev, normalizedCfg) ? prev : normalizedCfg));
+        setErrorMessage(null);
       }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(`Failed to save theme preference: ${msg}`);
+    } finally {
+      pendingConfigMutationsRef.current = Math.max(0, pendingConfigMutationsRef.current - 1);
     }
   };
 
   const handleTogglePin = async (port: number) => {
     if (isTauri) {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const updated = await invoke<number[]>("toggle_pin_port", { port });
-      setConfig((prev) => ({ ...prev, pinned_ports: updated }));
+      configGenerationRef.current += 1;
+      pendingConfigMutationsRef.current += 1;
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const updated = await invoke<number[]>("toggle_pin_port", { port });
+        setConfig((prev) => ({ ...prev, pinned_ports: updated }));
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(`Failed to update pinned port: ${msg}`);
+      } finally {
+        pendingConfigMutationsRef.current = Math.max(0, pendingConfigMutationsRef.current - 1);
+      }
     } else {
       setConfig((prev) => {
         const exists = prev.pinned_ports.includes(port);

@@ -69,6 +69,7 @@ fn main() {
             commands::execute_action,
             commands::get_config,
             commands::save_config,
+            commands::set_theme,
             commands::toggle_pin_port,
             commands::get_cli_link_status,
             commands::install_cli_link,
