@@ -10,7 +10,7 @@ pub mod socket;
 pub use cli_link::{
     get_cli_link_status, install_cli_link, uninstall_cli_link, CliLinkState, CliLinkStatus,
 };
-pub use config::{get_config_path, load_config, save_config, PortlyConfig};
+pub use config::{get_config_path, load_config, save_config, PortlyConfig, Theme};
 pub use error::CoreError;
 pub use process::ProcessInfo;
 pub use socket::{detect_port_conflicts, ListeningSocket, PortConflict, Protocol};
@@ -125,9 +125,14 @@ mod tests {
             auto_refresh_secs: 5,
             use_https: true,
             pinned_ports: vec![3000, 8080],
+            theme: Theme::Light,
         };
 
         let serialized = toml::to_string_pretty(&config).expect("Must serialize to TOML");
+        assert!(
+            serialized.contains("theme = \"light\""),
+            "Serialized TOML should contain theme = \"light\""
+        );
         let deserialized: PortlyConfig =
             toml::from_str(&serialized).expect("Must deserialize from TOML");
 
@@ -136,5 +141,30 @@ mod tests {
         assert_eq!(deserialized.auto_refresh_secs, 5);
         assert!(deserialized.use_https);
         assert_eq!(deserialized.pinned_ports, vec![3000, 8080]);
+        assert_eq!(deserialized.theme, Theme::Light);
+    }
+
+    #[test]
+    fn test_config_theme_default_backward_compatibility() {
+        // Legacy config without a `theme` key must default to Dark
+        let legacy_toml = r#"
+preferred_editor = "code"
+auto_refresh_secs = 2
+use_https = false
+pinned_ports = [5173]
+"#;
+        let deserialized: PortlyConfig =
+            toml::from_str(legacy_toml).expect("Must deserialize legacy config without theme");
+        assert_eq!(deserialized.theme, Theme::Dark);
+        assert_eq!(PortlyConfig::default().theme, Theme::Dark);
+
+        // Explicit dark and light values round-trip cleanly
+        let dark_cfg: PortlyConfig =
+            toml::from_str("theme = \"dark\"").expect("Must deserialize explicit dark theme");
+        assert_eq!(dark_cfg.theme, Theme::Dark);
+
+        let light_cfg: PortlyConfig =
+            toml::from_str("theme = \"light\"").expect("Must deserialize explicit light theme");
+        assert_eq!(light_cfg.theme, Theme::Light);
     }
 }

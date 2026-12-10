@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortlyConfig {
     #[serde(default)]
@@ -15,6 +23,8 @@ pub struct PortlyConfig {
     pub use_https: bool,
     #[serde(default)]
     pub pinned_ports: Vec<u16>,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 fn default_auto_refresh() -> u64 {
@@ -29,6 +39,7 @@ impl Default for PortlyConfig {
             auto_refresh_secs: 2,
             use_https: false,
             pinned_ports: Vec::new(),
+            theme: Theme::Dark,
         }
     }
 }

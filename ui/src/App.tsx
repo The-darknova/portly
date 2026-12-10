@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
-import { Activity, AlertCircle, Settings } from "lucide-react";
-import { ListeningSocket, PortConflict, Protocol, PortlyConfig } from "./types";
+import { Activity, AlertCircle, Moon, Settings, Sun } from "lucide-react";
+import { ListeningSocket, PortConflict, Protocol, PortlyConfig, Theme } from "./types";
 import { SearchBar } from "./components/SearchBar";
 import { PortTable } from "./components/PortTable";
 import { ConflictBanner } from "./components/ConflictBanner";
@@ -8,6 +8,32 @@ import { SettingsModal } from "./components/SettingsModal";
 
 // Check if running inside Tauri
 const isTauri = typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+const THEME_STORAGE_KEY = "portly-theme";
+
+function normalizeTheme(value: unknown): Theme {
+  return value === "light" ? "light" : "dark";
+}
+
+function getInitialTheme(): Theme {
+  if (typeof window === "undefined") return "dark";
+  try {
+    return normalizeTheme(window.localStorage.getItem(THEME_STORAGE_KEY));
+  } catch {
+    return "dark";
+  }
+}
+
+function applyDocumentTheme(theme: Theme): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.classList.toggle("dark", theme === "dark");
+  root.style.colorScheme = theme;
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
 
 export const App: React.FC = () => {
   const [sockets, setSockets] = useState<ListeningSocket[]>([]);
@@ -18,13 +44,18 @@ export const App: React.FC = () => {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [config, setConfig] = useState<PortlyConfig>({
+  const [config, setConfig] = useState<PortlyConfig>(() => ({
     preferred_editor: null,
     preferred_terminal: null,
     auto_refresh_secs: 2,
     use_https: false,
     pinned_ports: [],
-  });
+    theme: getInitialTheme(),
+  }));
+
+  useEffect(() => {
+    applyDocumentTheme(config.theme);
+  }, [config.theme]);
 
   const fetchSockets = useCallback(async () => {
     setIsRefreshing(true);
@@ -39,7 +70,7 @@ export const App: React.FC = () => {
         ]);
         setSockets(data);
         setConflicts(conflictData);
-        setConfig(cfg);
+        setConfig({ ...cfg, theme: normalizeTheme(cfg.theme) });
       } else {
         // Fallback demo dataset for browser-only development previews
         setSockets([
@@ -122,11 +153,30 @@ export const App: React.FC = () => {
   }, [fetchSockets, isSettingsOpen, query]);
 
   const handleSaveConfig = async (newConfig: PortlyConfig) => {
+    const normalized: PortlyConfig = {
+      ...newConfig,
+      theme: normalizeTheme(newConfig.theme),
+    };
     if (isTauri) {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("save_config", { config: newConfig });
+      await invoke("save_config", { config: normalized });
     }
-    setConfig(newConfig);
+    setConfig(normalized);
+  };
+
+  const handleToggleTheme = async () => {
+    const nextTheme: Theme = config.theme === "dark" ? "light" : "dark";
+    const updatedConfig: PortlyConfig = { ...config, theme: nextTheme };
+    setConfig(updatedConfig);
+    if (isTauri) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("save_config", { config: updatedConfig });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(`Failed to save theme preference: ${msg}`);
+      }
+    }
   };
 
   const handleTogglePin = async (port: number) => {
@@ -244,43 +294,58 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="flex flex-col h-screen bg-slate-950 text-slate-100 select-none overflow-hidden font-sans">
+    <div className="flex flex-col h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none overflow-hidden font-sans transition-colors">
       {/* Top Header */}
-      <header className="flex items-center justify-between px-5 py-3 bg-slate-900 border-b border-slate-800">
+      <header className="flex items-center justify-between px-5 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center shadow-lg shadow-blue-500/20">
             <Activity className="w-5 h-5 text-white" />
           </div>
           <div>
-            <h1 className="text-base font-bold tracking-tight text-white flex items-center gap-2">
+            <h1 className="text-base font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
               Portly
-              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.2 bg-blue-950 text-blue-400 border border-blue-800/60 rounded">
+              <span className="text-[10px] font-semibold uppercase px-1.5 py-0.2 bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-800/60 rounded">
                 v0.1.0
               </span>
             </h1>
-            <p className="text-[11px] text-slate-400">Cross-Platform Port & Process Manager</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Cross-Platform Port & Process Manager</p>
           </div>
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono">
-          <div className="flex items-center gap-1.5 text-slate-400">
+          <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
             <span className="w-2 h-2 rounded-full bg-blue-500" />
-            TCP: <span className="text-slate-200 font-semibold">{activeTcpCount}</span>
+            TCP: <span className="text-slate-900 dark:text-slate-200 font-semibold">{activeTcpCount}</span>
           </div>
-          <div className="flex items-center gap-1.5 text-slate-400">
+          <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
             <span className="w-2 h-2 rounded-full bg-purple-500" />
-            UDP: <span className="text-slate-200 font-semibold">{activeUdpCount}</span>
+            UDP: <span className="text-slate-900 dark:text-slate-200 font-semibold">{activeUdpCount}</span>
           </div>
           {!isTauri && (
-            <div className="px-2.5 py-1 bg-amber-950/60 border border-amber-800/60 text-amber-300 rounded text-[11px] flex items-center gap-1">
+            <div className="px-2.5 py-1 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 rounded text-[11px] flex items-center gap-1">
               <AlertCircle className="w-3.5 h-3.5" />
               Web Preview
             </div>
           )}
           <button
+            type="button"
+            onClick={handleToggleTheme}
+            title={config.theme === "dark" ? "Switch to White (Light) theme" : "Switch to Dark theme"}
+            aria-label={config.theme === "dark" ? "Switch to White (Light) theme" : "Switch to Dark theme"}
+            className="p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700/60 transition"
+          >
+            {config.theme === "dark" ? (
+              <Sun className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setIsSettingsOpen(true)}
             title="Preferences & Settings"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 border border-slate-700/60 transition"
+            aria-label="Preferences & Settings"
+            className="p-1.5 rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700/60 transition"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -301,7 +366,7 @@ export const App: React.FC = () => {
 
       {/* Error Alert */}
       {errorMessage && (
-        <div className="px-4 py-2 bg-rose-950/80 border-b border-rose-800/80 text-rose-300 text-xs flex items-center gap-2">
+        <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/80 border-b border-rose-200 dark:border-rose-800/80 text-rose-800 dark:text-rose-300 text-xs flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           {errorMessage}
         </div>
@@ -311,7 +376,7 @@ export const App: React.FC = () => {
       <ConflictBanner conflicts={conflicts} />
 
       {/* Main Port Table */}
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-auto bg-white dark:bg-slate-950">
         <PortTable
           sockets={sortedSockets}
           pinnedPorts={config.pinned_ports}
@@ -325,16 +390,16 @@ export const App: React.FC = () => {
       </main>
 
       {/* Status Bar */}
-      <footer className="flex items-center justify-between px-4 py-2 bg-slate-900/90 border-t border-slate-800 text-[11px] text-slate-400 font-mono">
+      <footer className="flex items-center justify-between px-4 py-2 bg-slate-50 dark:bg-slate-900/90 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 font-mono">
         <div className="flex items-center gap-3">
-          <span>Total Listeners: <strong className="text-slate-200">{sockets.length}</strong></span>
-          <span>Showing: <strong className="text-slate-200">{sortedSockets.length}</strong></span>
+          <span>Total Listeners: <strong className="text-slate-900 dark:text-slate-200">{sockets.length}</strong></span>
+          <span>Showing: <strong className="text-slate-900 dark:text-slate-200">{sortedSockets.length}</strong></span>
           {config.pinned_ports.length > 0 && (
-            <span className="text-amber-400">Pinned: <strong>{config.pinned_ports.length}</strong></span>
+            <span className="text-amber-600 dark:text-amber-400">Pinned: <strong>{config.pinned_ports.length}</strong></span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <span>CLI: <code className="text-blue-400">portly list</code></span>
+          <span>CLI: <code className="text-blue-600 dark:text-blue-400">portly list</code></span>
         </div>
       </footer>
 
