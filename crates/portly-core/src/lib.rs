@@ -12,12 +12,15 @@ pub use cli_link::{
 };
 pub use config::{get_config_path, load_config, save_config, PortlyConfig};
 pub use error::CoreError;
-pub use process::ProcessInfo;
-pub use socket::{detect_port_conflicts, ListeningSocket, PortConflict, Protocol};
+pub use process::{build_process_tree, ProcessAncestor, ProcessInfo};
+pub use socket::{
+    detect_port_conflicts, is_web_port, ListeningSocket, PortConflict, Protocol, WEB_PORTS,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::net::TcpListener;
 
     #[test]
@@ -31,10 +34,30 @@ mod tests {
             info.cwd.is_some(),
             "Current process should have a resolved CWD"
         );
+        assert!(
+            info.memory_bytes > 0,
+            "Current process should report non-zero RSS memory_bytes"
+        );
+        assert!(
+            info.cpu_usage.is_finite() && info.cpu_usage >= 0.0,
+            "CPU usage should be a finite non-negative number"
+        );
+        assert!(
+            info.parent_pid.is_some(),
+            "Test runner process should have a parent PID"
+        );
+        assert!(
+            !info.process_tree.is_empty(),
+            "Current process should have at least one ancestor in process_tree"
+        );
+        assert_eq!(
+            info.process_tree.last().map(|a| a.pid),
+            info.parent_pid,
+            "Last element of process_tree should match immediate parent_pid"
+        );
 
         let expected_cwd = std::env::current_dir().unwrap();
         let actual_cwd = std::path::PathBuf::from(info.cwd.unwrap());
-        // Standardize canonical paths
         let canonical_expected = expected_cwd.canonicalize().unwrap_or(expected_cwd);
         let canonical_actual = actual_actual_path(&actual_cwd);
         assert_eq!(canonical_actual, canonical_expected);
@@ -76,6 +99,120 @@ mod tests {
             sock.cwd.is_some(),
             "CWD should be resolved for listener process"
         );
+        assert!(
+            sock.memory_bytes.unwrap_or(0) > 0,
+            "Listener socket should include RSS memory_bytes"
+        );
+        assert!(
+            sock.cpu_usage.is_some(),
+            "Listener socket should include cpu_usage"
+        );
+        assert!(
+            !sock.process_tree.is_empty(),
+            "Listener socket should include non-empty process_tree"
+        );
+    }
+
+    #[test]
+    fn test_process_tree_hierarchy_and_cycle_safety() {
+        let mut table: HashMap<u32, (Option<u32>, &str)> = HashMap::new();
+        table.insert(1, (None, "systemd"));
+        table.insert(100, (Some(1), "zsh"));
+        table.insert(200, (Some(100), "npm"));
+        table.insert(300, (Some(200), "vite"));
+        table.insert(400, (Some(300), "esbuild"));
+
+        let tree = build_process_tree(400, Some(300), |pid| {
+            table
+                .get(&pid)
+                .map(|&(ppid, name)| (ppid, name.to_string()))
+        });
+
+        assert_eq!(
+            tree,
+            vec![
+                ProcessAncestor {
+                    pid: 1,
+                    name: "systemd".to_string()
+                },
+                ProcessAncestor {
+                    pid: 100,
+                    name: "zsh".to_string()
+                },
+                ProcessAncestor {
+                    pid: 200,
+                    name: "npm".to_string()
+                },
+                ProcessAncestor {
+                    pid: 300,
+                    name: "vite".to_string()
+                },
+            ]
+        );
+
+        // Cycle safety: 10 -> 20 -> 30 -> 20
+        let mut cyclic: HashMap<u32, (Option<u32>, &str)> = HashMap::new();
+        cyclic.insert(10, (Some(20), "child"));
+        cyclic.insert(20, (Some(30), "parent"));
+        cyclic.insert(30, (Some(20), "grandparent"));
+
+        let cyclic_tree = build_process_tree(10, Some(20), |pid| {
+            cyclic
+                .get(&pid)
+                .map(|&(ppid, name)| (ppid, name.to_string()))
+        });
+        assert_eq!(
+            cyclic_tree,
+            vec![
+                ProcessAncestor {
+                    pid: 30,
+                    name: "grandparent".to_string()
+                },
+                ProcessAncestor {
+                    pid: 20,
+                    name: "parent".to_string()
+                },
+            ]
+        );
+
+        // Self-parent and PID 0 should terminate cleanly with empty tree
+        let self_tree = build_process_tree(42, Some(42), |_| Some((Some(42), "self".to_string())));
+        assert!(self_tree.is_empty());
+
+        let zero_tree = build_process_tree(1, Some(0), |_| Some((None, "swapper".to_string())));
+        assert!(zero_tree.is_empty());
+    }
+
+    #[test]
+    fn test_web_port_classification() {
+        for port in [
+            80, 443, 3000, 3001, 4200, 5000, 5173, 8000, 8080, 8443, 8888, 9000,
+        ] {
+            assert!(
+                is_web_port(port),
+                "Expected {port} to be classified as web port"
+            );
+        }
+        for port in [0, 22, 53, 631, 3306, 5353, 5432, 6379, 27017, 41641] {
+            assert!(
+                !is_web_port(port),
+                "Expected {port} NOT to be classified as web port"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_proc_stat_parsing() {
+        let sample = "12345 (Web Content (isolated)) S 9876 12345 100 0 -1 4194304";
+        let parsed = os::linux::parse_proc_stat_ppid_and_name(sample).unwrap();
+        assert_eq!(parsed.0, Some(9876));
+        assert_eq!(parsed.1, "Web Content (isolated)");
+
+        let pid1 = "1 (systemd) S 0 1 1 0 -1 4194560";
+        let parsed_pid1 = os::linux::parse_proc_stat_ppid_and_name(pid1).unwrap();
+        assert_eq!(parsed_pid1.0, None);
+        assert_eq!(parsed_pid1.1, "systemd");
     }
 
     #[test]
@@ -97,6 +234,13 @@ mod tests {
             user: None,
             state: "LISTEN".to_string(),
             is_elevated: false,
+            parent_pid: Some(1),
+            process_tree: vec![ProcessAncestor {
+                pid: 1,
+                name: "systemd".to_string(),
+            }],
+            memory_bytes: Some(1024 * 1024),
+            cpu_usage: Some(0.5),
         };
         let s2 = ListeningSocket {
             protocol: Protocol::Tcp,
@@ -109,6 +253,13 @@ mod tests {
             user: None,
             state: "LISTEN".to_string(),
             is_elevated: false,
+            parent_pid: Some(1),
+            process_tree: vec![ProcessAncestor {
+                pid: 1,
+                name: "systemd".to_string(),
+            }],
+            memory_bytes: Some(2 * 1024 * 1024),
+            cpu_usage: Some(1.0),
         };
         let conflicts = detect_port_conflicts(&[s1, s2]);
         assert_eq!(conflicts.len(), 1);

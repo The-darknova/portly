@@ -1,19 +1,171 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { Activity, AlertCircle, Settings } from "lucide-react";
-import { ListeningSocket, PortConflict, Protocol, PortlyConfig } from "./types";
+import {
+  isWebPort,
+  ListeningSocket,
+  PortConflict,
+  PortlyConfig,
+  QuickFilter,
+} from "./types";
 import { SearchBar } from "./components/SearchBar";
+import { FilterChips, FilterChipCounts } from "./components/FilterChips";
 import { PortTable } from "./components/PortTable";
 import { ConflictBanner } from "./components/ConflictBanner";
 import { SettingsModal } from "./components/SettingsModal";
 
 // Check if running inside Tauri
-const isTauri = typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+const isTauri =
+  typeof window !== "undefined" &&
+  ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+
+function computeConflicts(sockets: ListeningSocket[]): PortConflict[] {
+  const groups = new Map<string, ListeningSocket[]>();
+  for (const s of sockets) {
+    const key = `${s.protocol}:${s.local_port}`;
+    const list = groups.get(key) ?? [];
+    list.push(s);
+    groups.set(key, list);
+  }
+
+  const conflicts: PortConflict[] = [];
+  for (const list of groups.values()) {
+    if (list.length <= 1) continue;
+    const pids = Array.from(
+      new Set(list.map((s) => s.pid).filter((p): p is number => p !== null))
+    ).sort((a, b) => a - b);
+    const addrs = new Set(list.map((s) => s.local_address));
+    const hasWildcard = addrs.has("0.0.0.0") || addrs.has("::");
+    const hasSpecific = Array.from(addrs).some((a) => a !== "0.0.0.0" && a !== "::");
+
+    if (pids.length > 1 || (hasWildcard && hasSpecific)) {
+      conflicts.push({
+        port: list[0].local_port,
+        protocol: list[0].protocol,
+        sockets: list,
+        distinct_pids: pids,
+        has_address_collision: hasWildcard && hasSpecific,
+      });
+    }
+  }
+
+  return conflicts.sort((a, b) => a.port - b.port);
+}
+
+const PREVIEW_SOCKETS: ListeningSocket[] = [
+  {
+    protocol: "tcp",
+    local_address: "127.0.0.1",
+    local_port: 3000,
+    pid: 14201,
+    process_name: "node",
+    process_path: "/usr/bin/node",
+    cwd: "/home/danny/projects/my-web-app",
+    user: "danny",
+    state: "LISTEN",
+    is_elevated: false,
+    parent_pid: 14120,
+    process_tree: [
+      { pid: 1, name: "systemd" },
+      { pid: 12010, name: "zsh" },
+      { pid: 14120, name: "npm" },
+    ],
+    memory_bytes: 94 * 1024 * 1024,
+    cpu_usage: 1.8,
+  },
+  {
+    protocol: "tcp",
+    local_address: "127.0.0.1",
+    local_port: 5173,
+    pid: 18452,
+    process_name: "esbuild",
+    process_path: "/usr/bin/esbuild",
+    cwd: "/home/danny/allprojects/portly/ui",
+    user: "danny",
+    state: "LISTEN",
+    is_elevated: false,
+    parent_pid: 18400,
+    process_tree: [
+      { pid: 1012, name: "zsh" },
+      { pid: 4100, name: "npm" },
+      { pid: 18400, name: "vite" },
+    ],
+    memory_bytes: 62 * 1024 * 1024,
+    cpu_usage: 2.4,
+  },
+  {
+    protocol: "tcp",
+    local_address: "127.0.0.1",
+    local_port: 5432,
+    pid: 21040,
+    process_name: "postgres",
+    process_path: "/usr/bin/postgres",
+    cwd: "/var/lib/postgres/data",
+    user: "postgres",
+    state: "LISTEN",
+    is_elevated: false,
+    parent_pid: 1,
+    process_tree: [{ pid: 1, name: "systemd" }],
+    memory_bytes: 128 * 1024 * 1024,
+    cpu_usage: 0.4,
+  },
+  {
+    protocol: "tcp",
+    local_address: "0.0.0.0",
+    local_port: 8080,
+    pid: 24510,
+    process_name: "caddy",
+    process_path: "/usr/bin/caddy",
+    cwd: "/etc/caddy",
+    user: "root",
+    state: "LISTEN",
+    is_elevated: true,
+    parent_pid: 1,
+    process_tree: [{ pid: 1, name: "systemd" }],
+    memory_bytes: 41 * 1024 * 1024,
+    cpu_usage: 0.7,
+  },
+  {
+    protocol: "tcp",
+    local_address: "127.0.0.1",
+    local_port: 8080,
+    pid: 24988,
+    process_name: "uvicorn",
+    process_path: "/usr/bin/python3",
+    cwd: "/home/danny/projects/api-gateway",
+    user: "danny",
+    state: "LISTEN",
+    is_elevated: false,
+    parent_pid: 24900,
+    process_tree: [
+      { pid: 12010, name: "zsh" },
+      { pid: 24900, name: "uv" },
+    ],
+    memory_bytes: 76 * 1024 * 1024,
+    cpu_usage: 1.1,
+  },
+  {
+    protocol: "udp",
+    local_address: "0.0.0.0",
+    local_port: 5353,
+    pid: 942,
+    process_name: "avahi-daemon",
+    process_path: "/usr/bin/avahi-daemon",
+    cwd: "/",
+    user: "avahi",
+    state: "LISTEN",
+    is_elevated: false,
+    parent_pid: 1,
+    process_tree: [{ pid: 1, name: "systemd" }],
+    memory_bytes: 6 * 1024 * 1024,
+    cpu_usage: 0.1,
+  },
+];
 
 export const App: React.FC = () => {
   const [sockets, setSockets] = useState<ListeningSocket[]>([]);
   const [conflicts, setConflicts] = useState<PortConflict[]>([]);
   const [query, setQuery] = useState("");
-  const [protocolFilter, setProtocolFilter] = useState<Protocol | "all">("all");
+  const [activeFilter, setActiveFilter] = useState<QuickFilter>("all");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -41,45 +193,8 @@ export const App: React.FC = () => {
         setConflicts(conflictData);
         setConfig(cfg);
       } else {
-        // Fallback demo dataset for browser-only development previews
-        setSockets([
-          {
-            protocol: "tcp",
-            local_address: "127.0.0.1",
-            local_port: 3000,
-            pid: 14201,
-            process_name: "node",
-            process_path: "/usr/bin/node",
-            cwd: "/home/danny/projects/my-web-app",
-            user: "danny",
-            state: "LISTEN",
-            is_elevated: false,
-          },
-          {
-            protocol: "tcp",
-            local_address: "127.0.0.1",
-            local_port: 5173,
-            pid: 18452,
-            process_name: "vite",
-            process_path: "/usr/bin/vite",
-            cwd: "/home/danny/allprojects/portly/ui",
-            user: "danny",
-            state: "LISTEN",
-            is_elevated: false,
-          },
-          {
-            protocol: "tcp",
-            local_address: "0.0.0.0",
-            local_port: 8080,
-            pid: 24510,
-            process_name: "caddy",
-            process_path: "/usr/bin/caddy",
-            cwd: "/etc/caddy",
-            user: "root",
-            state: "LISTEN",
-            is_elevated: true,
-          },
-        ]);
+        setSockets(PREVIEW_SOCKETS);
+        setConflicts(computeConflicts(PREVIEW_SOCKETS));
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -205,14 +320,64 @@ export const App: React.FC = () => {
     }
   };
 
+  const conflictSocketKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of conflicts) {
+      set.add(`${c.protocol.toLowerCase()}:${c.port}`);
+    }
+    return set;
+  }, [conflicts]);
+
+  const chipCounts: FilterChipCounts = useMemo(() => {
+    let web = 0;
+    let tcp = 0;
+    let udp = 0;
+    let conflictCount = 0;
+
+    for (const s of sockets) {
+      const proto = s.protocol.toLowerCase();
+      if (proto === "tcp") {
+        tcp += 1;
+        if (isWebPort(s.local_port)) {
+          web += 1;
+        }
+      } else if (proto === "udp") {
+        udp += 1;
+      }
+      if (conflictSocketKeys.has(`${proto}:${s.local_port}`)) {
+        conflictCount += 1;
+      }
+    }
+
+    return {
+      all: sockets.length,
+      web,
+      tcp,
+      udp,
+      conflicts: conflictCount,
+    };
+  }, [sockets, conflictSocketKeys]);
+
   // Filter sockets
   const filteredSockets = useMemo(() => {
     return sockets.filter((s) => {
-      // Protocol filter
-      if (protocolFilter !== "all" && s.protocol.toLowerCase() !== protocolFilter) {
+      const proto = s.protocol.toLowerCase();
+      if (activeFilter === "tcp" && proto !== "tcp") {
         return false;
       }
-      // Query filter
+      if (activeFilter === "udp" && proto !== "udp") {
+        return false;
+      }
+      if (activeFilter === "web" && (proto !== "tcp" || !isWebPort(s.local_port))) {
+        return false;
+      }
+      if (
+        activeFilter === "conflicts" &&
+        !conflictSocketKeys.has(`${proto}:${s.local_port}`)
+      ) {
+        return false;
+      }
+
       if (!query.trim()) return true;
       const q = query.toLowerCase();
       const portMatch = s.local_port.toString().includes(q);
@@ -221,7 +386,7 @@ export const App: React.FC = () => {
       const cwdMatch = s.cwd?.toLowerCase().includes(q) ?? false;
       return portMatch || nameMatch || pidMatch || cwdMatch;
     });
-  }, [sockets, protocolFilter, query]);
+  }, [sockets, activeFilter, conflictSocketKeys, query]);
 
   // Sort sockets: pinned ports first, then ascending port number
   const sortedSockets = useMemo(() => {
@@ -233,15 +398,6 @@ export const App: React.FC = () => {
       return a.local_port - b.local_port;
     });
   }, [filteredSockets, config.pinned_ports]);
-
-  const activeTcpCount = useMemo(
-    () => sockets.filter((s) => s.protocol.toLowerCase() === "tcp").length,
-    [sockets]
-  );
-  const activeUdpCount = useMemo(
-    () => sockets.filter((s) => s.protocol.toLowerCase() === "udp").length,
-    [sockets]
-  );
 
   return (
     <div className="flex flex-col h-screen bg-slate-950 text-slate-100 select-none overflow-hidden font-sans">
@@ -258,18 +414,20 @@ export const App: React.FC = () => {
                 v0.1.0
               </span>
             </h1>
-            <p className="text-[11px] text-slate-400">Cross-Platform Port & Process Manager</p>
+            <p className="text-[11px] text-slate-400">
+              Cross-Platform Port &amp; Process Manager
+            </p>
           </div>
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono">
           <div className="flex items-center gap-1.5 text-slate-400">
             <span className="w-2 h-2 rounded-full bg-blue-500" />
-            TCP: <span className="text-slate-200 font-semibold">{activeTcpCount}</span>
+            TCP: <span className="text-slate-200 font-semibold">{chipCounts.tcp}</span>
           </div>
           <div className="flex items-center gap-1.5 text-slate-400">
             <span className="w-2 h-2 rounded-full bg-purple-500" />
-            UDP: <span className="text-slate-200 font-semibold">{activeUdpCount}</span>
+            UDP: <span className="text-slate-200 font-semibold">{chipCounts.udp}</span>
           </div>
           {!isTauri && (
             <div className="px-2.5 py-1 bg-amber-950/60 border border-amber-800/60 text-amber-300 rounded text-[11px] flex items-center gap-1">
@@ -291,12 +449,19 @@ export const App: React.FC = () => {
       <SearchBar
         query={query}
         onQueryChange={setQuery}
-        protocolFilter={protocolFilter}
-        onProtocolChange={setProtocolFilter}
+        activeFilter={activeFilter}
+        onFilterChange={setActiveFilter}
         onRefresh={fetchSockets}
         isRefreshing={isRefreshing}
         autoRefresh={autoRefresh}
         onToggleAutoRefresh={() => setAutoRefresh(!autoRefresh)}
+      />
+
+      {/* Quick Filter Chips */}
+      <FilterChips
+        activeFilter={activeFilter}
+        onFilterChange={setActiveFilter}
+        counts={chipCounts}
       />
 
       {/* Error Alert */}
@@ -327,14 +492,22 @@ export const App: React.FC = () => {
       {/* Status Bar */}
       <footer className="flex items-center justify-between px-4 py-2 bg-slate-900/90 border-t border-slate-800 text-[11px] text-slate-400 font-mono">
         <div className="flex items-center gap-3">
-          <span>Total Listeners: <strong className="text-slate-200">{sockets.length}</strong></span>
-          <span>Showing: <strong className="text-slate-200">{sortedSockets.length}</strong></span>
+          <span>
+            Total Listeners: <strong className="text-slate-200">{sockets.length}</strong>
+          </span>
+          <span>
+            Showing: <strong className="text-slate-200">{sortedSockets.length}</strong>
+          </span>
           {config.pinned_ports.length > 0 && (
-            <span className="text-amber-400">Pinned: <strong>{config.pinned_ports.length}</strong></span>
+            <span className="text-amber-400">
+              Pinned: <strong>{config.pinned_ports.length}</strong>
+            </span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <span>CLI: <code className="text-blue-400">portly list</code></span>
+          <span>
+            CLI: <code className="text-blue-400">portly list</code>
+          </span>
         </div>
       </footer>
 

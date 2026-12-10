@@ -51,16 +51,16 @@ This document outlines the phased roadmap for **Portly**, tracking completed pha
 - [x] Built in-app Settings modal for visual preference management.
 - [x] Added global keyboard shortcuts (`Ctrl+R` to refresh, `Escape` to close modals/clear search).
 
+### Phase 7: Process Hierarchy & System Tray Enhancements
+- [x] **Tray Quick Menu for Web Ports**: Inject active listening web ports directly into the system tray context menu to launch them in 1 click without opening the window.
+- [x] **Dynamic Tray Tooltip**: Display live active port count in the system tray tooltip (e.g. `Portly: 14 active ports`).
+- [x] **Parent Process Hierarchy (PPID)**: Display parent process tree in an expandable row (e.g. `zsh` -> `npm` -> `vite` -> `esbuild`).
+- [x] **Real-Time Resource Metrics**: Display memory RSS (in MB) and CPU% next to the process name in both CLI and GUI.
+- [x] **Quick Filter Chips**: Add one-click filter pills above the socket table (`Web Only`, `TCP Only`, `UDP Only`, `Conflicts Only`).
+
 ---
 
 ## Upcoming Phases
-
-### Phase 7: Process Hierarchy & System Tray Enhancements
-- [ ] **Tray Quick Menu for Web Ports**: Inject active listening web ports directly into the system tray context menu to launch them in 1 click without opening the window.
-- [ ] **Dynamic Tray Tooltip**: Display live active port count in the system tray tooltip (e.g. `Portly: 14 active ports`).
-- [ ] **Parent Process Hierarchy (PPID)**: Display parent process tree in an expandable row (e.g. `zsh` -> `npm` -> `vite` -> `esbuild`).
-- [ ] **Real-Time Resource Metrics**: Display memory RSS (in MB) and CPU% next to the process name in both CLI and GUI.
-- [ ] **Quick Filter Chips**: Add one-click filter pills above the socket table (`Web Only`, `TCP Only`, `UDP Only`, `Conflicts Only`).
 
 ### Phase 8: Package Manager Distribution
 - [ ] Submit `portly-bin` to Arch User Repository (AUR).

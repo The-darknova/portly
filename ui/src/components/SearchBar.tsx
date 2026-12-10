@@ -1,12 +1,12 @@
 import React from "react";
 import { Search, RefreshCw, X } from "lucide-react";
-import { Protocol } from "../types";
+import { QuickFilter } from "../types";
 
 interface SearchBarProps {
   query: string;
   onQueryChange: (q: string) => void;
-  protocolFilter: Protocol | "all";
-  onProtocolChange: (proto: Protocol | "all") => void;
+  activeFilter: QuickFilter;
+  onFilterChange: (filter: QuickFilter) => void;
   onRefresh: () => void;
   isRefreshing: boolean;
   autoRefresh: boolean;
@@ -16,8 +16,8 @@ interface SearchBarProps {
 export const SearchBar: React.FC<SearchBarProps> = ({
   query,
   onQueryChange,
-  protocolFilter,
-  onProtocolChange,
+  activeFilter,
+  onFilterChange,
   onRefresh,
   isRefreshing,
   autoRefresh,
@@ -49,9 +49,9 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           {(["all", "tcp", "udp"] as const).map((proto) => (
             <button
               key={proto}
-              onClick={() => onProtocolChange(proto)}
+              onClick={() => onFilterChange(proto)}
               className={`px-3 py-1 rounded-md transition-all ${
-                protocolFilter === proto
+                activeFilter === proto
                   ? "bg-blue-600 text-white font-semibold shadow-sm"
                   : "text-slate-400 hover:text-slate-200"
               }`}

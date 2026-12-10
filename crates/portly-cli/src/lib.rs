@@ -514,8 +514,17 @@ pub fn handle_open(port: Option<u16>, https: bool) {
         Some(p) => p,
         None => {
             let sockets = portly_core::os::scan_listening_sockets_impl().unwrap_or_default();
-            let web_ports = [3000, 5173, 8080, 8000, 4200, 8081, 8888, 80, 443];
-            let detected_web = sockets.iter().find(|s| web_ports.contains(&s.local_port));
+            let detected_web = sockets
+                .iter()
+                .find(|s| {
+                    s.protocol == portly_core::Protocol::Tcp
+                        && portly_core::is_web_port(s.local_port)
+                })
+                .or_else(|| {
+                    sockets
+                        .iter()
+                        .find(|s| portly_core::is_web_port(s.local_port))
+                });
 
             if let Some(sock) = detected_web {
                 println!(
@@ -612,6 +621,22 @@ pub fn handle_cwd(port: u16, terminal: bool, editor: bool, reveal: bool) {
     }
 }
 
+pub fn format_process_with_metrics(socket: &ListeningSocket) -> String {
+    let name = socket.process_name.as_deref().unwrap_or("-");
+    match (socket.memory_bytes, socket.cpu_usage) {
+        (Some(mem), Some(cpu)) => {
+            let mem_mb = mem as f64 / (1024.0 * 1024.0);
+            format!("{name} ({mem_mb:.1} MB, {cpu:.1}%)")
+        }
+        (Some(mem), None) => {
+            let mem_mb = mem as f64 / (1024.0 * 1024.0);
+            format!("{name} ({mem_mb:.1} MB)")
+        }
+        (None, Some(cpu)) => format!("{name} ({cpu:.1}%)"),
+        (None, None) => name.to_string(),
+    }
+}
+
 pub fn render_table(sockets: &[ListeningSocket]) {
     let mut table = Table::new();
     table
@@ -630,7 +655,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
     for s in sockets {
         let proto = format!("{:?}", s.protocol).to_uppercase();
         let port = s.local_port.to_string();
-        let name = s.process_name.as_deref().unwrap_or("-");
+        let process_display = format_process_with_metrics(s);
         let pid = s
             .pid
             .map(|p| p.to_string())
@@ -648,7 +673,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
         table.add_row(Row::from(vec![
             Cell::new(proto),
             Cell::new(port).fg(Color::Green),
-            Cell::new(name).fg(Color::Yellow),
+            Cell::new(process_display).fg(Color::Yellow),
             Cell::new(pid).fg(Color::Magenta),
             user_cell,
             Cell::new(cwd),
@@ -795,5 +820,42 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+    }
+
+    #[test]
+    fn test_format_process_with_metrics_and_json_fields() {
+        let sock = ListeningSocket {
+            protocol: portly_core::Protocol::Tcp,
+            local_address: "127.0.0.1".to_string(),
+            local_port: 5173,
+            pid: Some(4321),
+            process_name: Some("vite".to_string()),
+            process_path: Some("/usr/bin/vite".to_string()),
+            cwd: Some("/tmp/app".to_string()),
+            user: Some("danny".to_string()),
+            state: "LISTEN".to_string(),
+            is_elevated: false,
+            parent_pid: Some(4000),
+            process_tree: vec![
+                portly_core::ProcessAncestor {
+                    pid: 1000,
+                    name: "zsh".to_string(),
+                },
+                portly_core::ProcessAncestor {
+                    pid: 4000,
+                    name: "npm".to_string(),
+                },
+            ],
+            memory_bytes: Some(50 * 1024 * 1024),
+            cpu_usage: Some(2.5),
+        };
+
+        assert_eq!(format_process_with_metrics(&sock), "vite (50.0 MB, 2.5%)");
+
+        let json = serde_json::to_value(&sock).unwrap();
+        assert_eq!(json["parent_pid"], 4000);
+        assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
+        assert_eq!(json["cpu_usage"], 2.5);
+        assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
     }
 }
