@@ -39,7 +39,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
       <button
         onClick={() => onOpenBrowser(socket.local_port)}
         title={`Open http://localhost:${socket.local_port} in browser`}
-        className="p-1.5 rounded-md text-slate-400 hover:text-blue-400 hover:bg-blue-950/40 border border-transparent hover:border-blue-800/40 transition-all"
+        className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 border border-transparent hover:border-blue-200 dark:hover:border-blue-800/40 transition-all"
       >
         <Globe className="w-4 h-4" />
       </button>
@@ -49,7 +49,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
         <button
           onClick={() => onOpenTerminal(socket.cwd!)}
           title={`Open terminal in ${socket.cwd}`}
-          className="p-1.5 rounded-md text-slate-400 hover:text-emerald-400 hover:bg-emerald-950/40 border border-transparent hover:border-emerald-800/40 transition-all"
+          className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-transparent hover:border-emerald-200 dark:hover:border-emerald-800/40 transition-all"
         >
           <Terminal className="w-4 h-4" />
         </button>
@@ -60,7 +60,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
         <button
           onClick={() => onOpenEditor(socket.cwd!)}
           title={`Open project root in Code Editor (Cursor / VS Code / Zed)`}
-          className="p-1.5 rounded-md text-slate-400 hover:text-cyan-400 hover:bg-cyan-950/40 border border-transparent hover:border-cyan-800/40 transition-all"
+          className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 border border-transparent hover:border-cyan-200 dark:hover:border-cyan-800/40 transition-all"
         >
           <Code2 className="w-4 h-4" />
         </button>
@@ -71,7 +71,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
         <button
           onClick={() => onOpenFolder(socket.cwd!)}
           title={`Reveal folder in File Manager`}
-          className="p-1.5 rounded-md text-slate-400 hover:text-amber-400 hover:bg-amber-950/40 border border-transparent hover:border-amber-800/40 transition-all"
+          className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 border border-transparent hover:border-amber-200 dark:hover:border-amber-800/40 transition-all"
         >
           <FolderOpen className="w-4 h-4" />
         </button>
@@ -84,13 +84,13 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
             <button
               onClick={() => setConfirmKill(true)}
               title="Terminate process"
-              className="p-1.5 rounded-md text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 border border-transparent hover:border-rose-800/40 transition-all"
+              className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-transparent hover:border-rose-200 dark:hover:border-rose-800/40 transition-all"
             >
               <Trash2 className="w-4 h-4" />
             </button>
           ) : (
-            <div className="absolute right-0 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 bg-slate-900 border border-rose-800/60 p-1 rounded-lg shadow-xl animate-in fade-in zoom-in-95 duration-100">
-              <span className="text-[11px] text-rose-300 font-medium px-1">Kill?</span>
+            <div className="absolute right-0 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-800/60 p-1 rounded-lg shadow-xl animate-in fade-in zoom-in-95 duration-100">
+              <span className="text-[11px] text-rose-700 dark:text-rose-300 font-medium px-1">Kill?</span>
               <button
                 disabled={isKilling}
                 onClick={() => handleKill(false, false)}
@@ -103,7 +103,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
                 disabled={isKilling}
                 onClick={() => handleKill(true, false)}
                 title="Forced SIGKILL (-9)"
-                className="px-2 py-0.5 text-xs bg-red-800 hover:bg-red-700 text-white rounded font-semibold transition-all"
+                className="px-2 py-0.5 text-xs bg-red-700 dark:bg-red-800 hover:bg-red-600 dark:hover:bg-red-700 text-white rounded font-semibold transition-all"
               >
                 Force
               </button>
@@ -118,7 +118,9 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
               <button
                 disabled={isKilling}
                 onClick={() => setConfirmKill(false)}
-                className="px-1.5 py-0.5 text-xs text-slate-400 hover:text-slate-200"
+                title="Cancel"
+                aria-label="Cancel kill confirmation"
+                className="px-1.5 py-0.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
               >
                 ✕
               </button>
