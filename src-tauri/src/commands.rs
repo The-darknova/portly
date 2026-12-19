@@ -18,12 +18,15 @@ pub struct QuickActionRequest {
 }
 
 #[tauri::command]
-pub async fn scan_ports() -> Result<Vec<ListeningSocket>, String> {
-    tokio::task::spawn_blocking(|| {
+pub async fn scan_ports(app: tauri::AppHandle) -> Result<Vec<ListeningSocket>, String> {
+    let sockets = tokio::task::spawn_blocking(|| {
         portly_core::os::scan_listening_sockets_impl().map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    crate::tray::update_tray_from_sockets(&app, &sockets);
+    Ok(sockets)
 }
 
 #[tauri::command]

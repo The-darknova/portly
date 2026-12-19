@@ -1,5 +1,21 @@
 export type Protocol = "tcp" | "udp";
 
+export type QuickFilter = "all" | "web" | "tcp" | "udp" | "conflicts";
+
+export const WEB_PORTS: ReadonlySet<number> = new Set([
+  80, 443, 3000, 3001, 3002, 3003, 4000, 4173, 4200, 4321, 5000, 5001, 5173, 5174, 6006, 8000,
+  8008, 8080, 8081, 8443, 8888, 9000,
+]);
+
+export function isWebPort(port: number): boolean {
+  return WEB_PORTS.has(port);
+}
+
+export interface ProcessAncestor {
+  pid: number;
+  name: string;
+}
+
 export interface ListeningSocket {
   protocol: Protocol;
   local_address: string;
@@ -11,6 +27,10 @@ export interface ListeningSocket {
   user: string | null;
   state: string;
   is_elevated: boolean;
+  parent_pid: number | null;
+  process_tree: ProcessAncestor[];
+  memory_bytes: number | null;
+  cpu_usage: number | null;
 }
 
 export interface PortConflict {

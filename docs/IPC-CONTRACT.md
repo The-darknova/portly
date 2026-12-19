@@ -8,6 +8,11 @@ This document defines the strongly-typed schema and events between the Rust back
 export type Protocol = "tcp" | "udp";
 export type SocketState = "LISTEN" | "ESTABLISHED" | "CLOSE_WAIT" | "TIME_WAIT";
 
+export interface ProcessAncestor {
+  pid: number;
+  name: string;
+}
+
 export interface ListeningSocket {
   protocol: Protocol;
   local_address: string;
@@ -18,7 +23,11 @@ export interface ListeningSocket {
   cwd: string | null;
   user: string | null;
   state: SocketState;
-  elevated: boolean;
+  is_elevated: boolean;
+  parent_pid: number | null;
+  process_tree: ProcessAncestor[];
+  memory_bytes: number | null;
+  cpu_usage: number | null;
 }
 
 export interface KillRequest {
