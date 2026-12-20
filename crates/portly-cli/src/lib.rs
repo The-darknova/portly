@@ -484,6 +484,11 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         std::process::exit(1);
     };
 
+    if let Err(e) = portly_core::killer::validate_pid(pid) {
+        eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
+        std::process::exit(1);
+    }
+
     println!(
         "Terminating process {} (PID: {}) on port {}...",
         sock.process_name.as_deref().unwrap_or("unknown").bold(),
@@ -494,10 +499,14 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     let res = if escalate {
         portly_core::killer::terminate_with_elevation(pid, force)
     } else {
-        portly_core::killer::terminate_process(pid, force).or_else(|_| {
-            println!("Unprivileged termination failed. Retrying with elevation...");
-            portly_core::killer::terminate_with_elevation(pid, force)
-        })
+        match portly_core::killer::terminate_process(pid, force) {
+            Ok(()) => Ok(()),
+            Err(portly_core::CoreError::PermissionDenied(_)) => {
+                println!("Unprivileged termination failed. Retrying with elevation...");
+                portly_core::killer::terminate_with_elevation(pid, force)
+            }
+            Err(e) => Err(e),
+        }
     };
 
     match res {

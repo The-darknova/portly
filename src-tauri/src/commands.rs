@@ -39,20 +39,36 @@ pub async fn detect_conflicts() -> Result<Vec<PortConflict>, String> {
     .map_err(|e| e.to_string())?
 }
 
+pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
+    portly_core::killer::validate_pid(req.pid).map_err(|e| e.to_string())?;
+
+    let sockets = portly_core::os::scan_listening_sockets_impl().map_err(|e| e.to_string())?;
+    if !sockets.iter().any(|s| s.pid == Some(req.pid)) {
+        return Err(format!(
+            "Refusing to terminate PID {}: process does not own an active listening socket",
+            req.pid
+        ));
+    }
+
+    if req.escalate {
+        portly_core::killer::terminate_with_elevation(req.pid, req.force).map_err(|e| e.to_string())
+    } else {
+        match portly_core::killer::terminate_process(req.pid, req.force) {
+            Ok(()) => Ok(()),
+            Err(portly_core::CoreError::PermissionDenied(_)) => {
+                portly_core::killer::terminate_with_elevation(req.pid, req.force)
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn kill_process(req: KillRequest) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        if req.escalate {
-            portly_core::killer::terminate_with_elevation(req.pid, req.force)
-                .map_err(|e| e.to_string())
-        } else {
-            portly_core::killer::terminate_process(req.pid, req.force)
-                .or_else(|_| portly_core::killer::terminate_with_elevation(req.pid, req.force))
-                .map_err(|e| e.to_string())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || kill_process_blocking(req))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -146,4 +162,74 @@ pub async fn uninstall_cli_link() -> Result<CliLinkStatus, String> {
     tokio::task::spawn_blocking(|| portly_core::uninstall_cli_link().map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn test_kill_process_rejects_invalid_pids() {
+        // Bind a real listening socket in the current process to prove self-PID
+        // validation runs even when the current process owns a listening socket.
+        let _listener =
+            TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral TCP listener");
+
+        let current_pid = std::process::id();
+        let invalid_pids = [0, 1, current_pid, (i32::MAX as u32) + 1, u32::MAX];
+
+        for pid in invalid_pids {
+            for escalate in [false, true] {
+                let err = kill_process_blocking(KillRequest {
+                    pid,
+                    force: false,
+                    escalate,
+                })
+                .expect_err(&format!(
+                    "kill_process_blocking must reject PID {pid} (escalate={escalate})"
+                ));
+                assert!(
+                    err.contains("Invalid PID"),
+                    "Expected Invalid PID error for PID {pid}, got: {err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_kill_process_rejects_live_pid_without_listening_socket() {
+        use std::process::Command;
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("Failed to spawn sleep child process");
+        let child_pid = child.id();
+
+        for escalate in [false, true] {
+            let err = kill_process_blocking(KillRequest {
+                pid: child_pid,
+                force: false,
+                escalate,
+            })
+            .expect_err("kill_process_blocking must reject PID without listening socket");
+            assert!(
+                err.contains("does not own an active listening socket"),
+                "Unexpected error for non-listening PID {child_pid}: {err}"
+            );
+        }
+
+        assert!(
+            child
+                .try_wait()
+                .expect("Failed to poll child status")
+                .is_none(),
+            "Non-listening child process must remain alive after rejected kill request"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
