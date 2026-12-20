@@ -53,6 +53,11 @@ impl Default for PortlyConfig {
 }
 
 pub fn get_config_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PORTLY_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        let mut path = PathBuf::from(dir);
+        path.push("config.toml");
+        return path;
+    }
     if let Some(mut dir) = dirs::config_dir() {
         dir.push("portly");
         dir.push("config.toml");
@@ -114,10 +119,28 @@ fn try_acquire_shared_lock(path: &Path) -> Option<ConfigFileLock> {
 fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        for attempt in 0..10 {
+        const MAX_ATTEMPTS: usize = 20;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+
+        let mut attempt = 0;
+        loop {
             match fs::rename(src, dst) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 9 => {
+                Err(e)
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(
+                                e.raw_os_error(),
+                                Some(
+                                    ERROR_ACCESS_DENIED
+                                        | ERROR_SHARING_VIOLATION
+                                        | ERROR_LOCK_VIOLATION
+                                )
+                            )) =>
+                {
+                    attempt += 1;
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(e) => return Err(e),
@@ -125,7 +148,10 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
 
-    fs::rename(src, dst)
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 fn load_config_from_path(path: &Path) -> PortlyConfig {
