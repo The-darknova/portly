@@ -22,7 +22,7 @@ interface PortTableProps {
   onOpenTerminal: (path: string) => void;
   onOpenFolder: (path: string) => void;
   onOpenEditor: (path: string) => void;
-  onKill: (pid: number, force: boolean, escalate: boolean) => Promise<void>;
+  onKill: (pid: number, force: boolean, escalate: boolean, pids?: number[]) => Promise<void>;
   onStopContainer: (container: ContainerInfo, force: boolean) => Promise<void>;
 }
 
@@ -102,7 +102,11 @@ export const PortTable: React.FC<PortTableProps> = ({
           {sockets.map((socket, idx) => {
             const isTcp = socket.protocol.toLowerCase() === "tcp";
             const isRoot = socket.user === "root" || socket.is_elevated;
-            const rowKey = `${socket.protocol}-${socket.local_address}-${socket.local_port}-${socket.pid ?? idx}`;
+            const pidKey =
+              socket.pids && socket.pids.length > 0
+                ? socket.pids.join(",")
+                : String(socket.pid ?? "none");
+            const rowKey = `${socket.protocol}-${socket.local_address}-${socket.local_port}-${pidKey}-${idx}`;
             const isExpanded = expandedRows.has(rowKey);
             const memLabel = formatMemoryMb(socket.memory_bytes);
             const cpuLabel = formatCpuPercent(socket.cpu_usage);
@@ -233,7 +237,19 @@ export const PortTable: React.FC<PortTableProps> = ({
 
                   {/* PID */}
                   <td className="py-3 px-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                    {socket.pid ?? "-"}
+                    {socket.pids && socket.pids.length > 1 ? (
+                      <div
+                        className="inline-flex items-center gap-1"
+                        title={`Shared listening socket PIDs: ${socket.pids.join(", ")}`}
+                      >
+                        <span>{socket.pid ?? socket.pids[0]}</span>
+                        <span className="px-1 py-0.5 rounded text-[10px] bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/50">
+                          +{socket.pids.length - 1}
+                        </span>
+                      </div>
+                    ) : (
+                      socket.pid ?? "-"
+                    )}
                   </td>
 
                   {/* User / Owner */}

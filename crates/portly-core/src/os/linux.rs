@@ -3,7 +3,7 @@ use crate::os::format_tcp_state;
 use crate::process::{
     build_process_tree, normalize_parent_pid, with_refreshed_system, ProcessAncestor, ProcessInfo,
 };
-use crate::socket::{ListeningSocket, Protocol};
+use crate::socket::{dedup_and_sort_sockets, normalize_associated_pids, ListeningSocket, Protocol};
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -176,7 +176,8 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
                 }
             };
 
-            let pid = s.associated_pids.first().copied();
+            let pids = normalize_associated_pids(&s.associated_pids);
+            let pid = pids.first().copied();
             let mut proc_name = None;
             let mut proc_path = None;
             let mut cwd = None;
@@ -225,6 +226,7 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
                 local_address: local_addr,
                 local_port,
                 pid,
+                pids,
                 process_name: proc_name,
                 process_path: proc_path,
                 cwd,
@@ -239,6 +241,7 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
             });
         }
 
+        dedup_and_sort_sockets(&mut result);
         Ok(result)
     })
 }

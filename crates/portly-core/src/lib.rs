@@ -19,7 +19,8 @@ pub use container::{stop_container, ContainerInfo, ContainerRegistry, ContainerR
 pub use error::CoreError;
 pub use process::{build_process_tree, ProcessAncestor, ProcessInfo};
 pub use socket::{
-    detect_port_conflicts, is_web_port, ListeningSocket, PortConflict, Protocol, WEB_PORTS,
+    dedup_and_sort_sockets, detect_port_conflicts, is_web_port, normalize_associated_pids,
+    ListeningSocket, PortConflict, Protocol, WEB_PORTS,
 };
 
 #[cfg(test)]
@@ -233,6 +234,7 @@ mod tests {
             local_address: "0.0.0.0".to_string(),
             local_port: 8080,
             pid: Some(100),
+            pids: vec![100],
             process_name: Some("server1".to_string()),
             process_path: None,
             cwd: None,
@@ -253,6 +255,7 @@ mod tests {
             local_address: "127.0.0.1".to_string(),
             local_port: 8080,
             pid: Some(200),
+            pids: vec![200],
             process_name: Some("server2".to_string()),
             process_path: None,
             cwd: None,

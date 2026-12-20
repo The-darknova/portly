@@ -31,6 +31,7 @@ export interface ListeningSocket {
   local_address: string;
   local_port: number;
   pid: number | null;
+  pids?: number[];
   process_name: string | null;
   process_path: string | null;
   cwd: string | null;
@@ -54,6 +55,7 @@ export interface PortConflict {
 
 export interface KillRequest {
   pid: number;
+  pids?: number[];
   force: boolean;
   escalate: boolean;
 }

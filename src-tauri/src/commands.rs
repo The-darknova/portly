@@ -5,6 +5,8 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 pub struct KillRequest {
     pub pid: u32,
+    #[serde(default)]
+    pub pids: Vec<u32>,
     pub force: bool,
     pub escalate: bool,
 }
@@ -46,36 +48,90 @@ pub async fn detect_conflicts() -> Result<Vec<PortConflict>, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn terminate_authorized_pid(req: KillRequest) -> Result<(), String> {
-    match portly_core::killer::terminate_process(req.pid, req.force) {
-        Ok(()) => Ok(()),
-        Err(portly_core::CoreError::PermissionDenied(_)) if req.escalate => {
-            portly_core::killer::terminate_with_elevation(req.pid, req.force)
-                .map_err(|e| e.to_string())
-        }
-        Err(portly_core::CoreError::StillRunning {
-            pid,
-            signal,
-            waited_ms,
-        }) if !req.force => Err(format!(
-            "Process {pid} is still running after {signal} (waited {waited_ms}ms). Retry with Force (SIGKILL)."
-        )),
-        Err(e) => Err(e.to_string()),
+fn collect_and_validate_target_pids(req: &KillRequest) -> Result<Vec<u32>, String> {
+    let mut raw_pids = req.pids.clone();
+    if req.pid != 0 || raw_pids.is_empty() {
+        raw_pids.push(req.pid);
     }
+    for &pid in &raw_pids {
+        portly_core::killer::validate_pid(pid).map_err(|e| e.to_string())?;
+    }
+    let target_pids = portly_core::normalize_associated_pids(&raw_pids);
+    if target_pids.is_empty() {
+        return Err("Invalid PID: no valid PID specified to terminate".to_string());
+    }
+    Ok(target_pids)
+}
+
+fn terminate_authorized_pids(
+    target_pids: &[u32],
+    force: bool,
+    escalate: bool,
+) -> Result<(), String> {
+    let mut signaled_any = false;
+    let mut not_found_pids = Vec::new();
+    let mut errors = Vec::new();
+
+    for &pid in target_pids {
+        match portly_core::killer::terminate_process(pid, force) {
+            Ok(()) => {
+                signaled_any = true;
+            }
+            // Sibling workers on a shared socket may exit as soon as the master exits.
+            Err(portly_core::CoreError::ProcessNotFound(p)) => {
+                not_found_pids.push(p);
+            }
+            Err(portly_core::CoreError::PermissionDenied(_)) if escalate => {
+                match portly_core::killer::terminate_with_elevation(pid, force) {
+                    Ok(()) => signaled_any = true,
+                    Err(portly_core::CoreError::StillRunning {
+                        pid,
+                        signal,
+                        waited_ms,
+                    }) if !force => errors.push(format!(
+                        "Process {pid} is still running after {signal} (waited {waited_ms}ms). Retry with Force (SIGKILL)."
+                    )),
+                    Err(err) => errors.push(format!("PID {pid}: {err}")),
+                }
+            }
+            Err(portly_core::CoreError::StillRunning {
+                pid,
+                signal,
+                waited_ms,
+            }) if !force => errors.push(format!(
+                "Process {pid} is still running after {signal} (waited {waited_ms}ms). Retry with Force (SIGKILL)."
+            )),
+            Err(err) => errors.push(format!("PID {pid}: {err}")),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    if !signaled_any {
+        if let Some(&first_missing) = not_found_pids.first() {
+            return Err(portly_core::CoreError::ProcessNotFound(first_missing).to_string());
+        }
+        return Err("No matching process was terminated".to_string());
+    }
+
+    Ok(())
 }
 
 pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
-    portly_core::killer::validate_pid(req.pid).map_err(|e| e.to_string())?;
+    let target_pids = collect_and_validate_target_pids(&req)?;
 
     let sockets = portly_core::os::scan_listening_sockets_impl().map_err(|e| e.to_string())?;
-    if !sockets.iter().any(|s| s.pid == Some(req.pid)) {
-        return Err(format!(
-            "Refusing to terminate PID {}: process does not own an active listening socket",
-            req.pid
-        ));
+    for &pid in &target_pids {
+        if !sockets.iter().any(|s| s.all_pids().contains(&pid)) {
+            return Err(format!(
+                "Refusing to terminate PID {pid}: process does not own an active listening socket"
+            ));
+        }
     }
 
-    terminate_authorized_pid(req)
+    terminate_authorized_pids(&target_pids, req.force, req.escalate)
 }
 
 #[tauri::command]
@@ -265,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn test_kill_process_blocking_rejects_empty_or_zero_pids() {
+        let err = kill_process_blocking(KillRequest {
+            pid: 0,
+            pids: vec![0],
+            force: false,
+            escalate: false,
+        })
+        .expect_err("zero/empty PIDs must be rejected");
+        assert!(
+            err.contains("Invalid PID"),
+            "expected invalid PID error, got: {err}"
+        );
+    }
+
+    #[test]
     fn test_kill_process_rejects_invalid_pids() {
         // Bind a real listening socket in the current process to prove self-PID
         // validation runs even when the current process owns a listening socket.
@@ -278,6 +349,7 @@ mod tests {
             for escalate in [false, true] {
                 let err = kill_process_blocking(KillRequest {
                     pid,
+                    pids: Vec::new(),
                     force: false,
                     escalate,
                 })
@@ -306,6 +378,7 @@ mod tests {
         for escalate in [false, true] {
             let err = kill_process_blocking(KillRequest {
                 pid: child_pid,
+                pids: Vec::new(),
                 force: false,
                 escalate,
             })
@@ -330,7 +403,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_terminate_authorized_pid_does_not_escalate_on_not_found_or_still_running() {
+    fn test_terminate_authorized_pids_does_not_escalate_on_not_found_or_still_running() {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
@@ -341,12 +414,8 @@ mod tests {
         let _ = short_lived.wait();
 
         for escalate in [false, true] {
-            let err = terminate_authorized_pid(KillRequest {
-                pid: exited_pid,
-                force: false,
-                escalate,
-            })
-            .expect_err("exited PID must fail without escalating");
+            let err = terminate_authorized_pids(&[exited_pid], false, escalate)
+                .expect_err("exited PID must fail without escalating");
             assert!(
                 err.contains("Process not found"),
                 "expected Process not found for escalate={escalate}, got: {err}"
@@ -365,24 +434,49 @@ mod tests {
             .expect("failed to read ready line");
         assert_eq!(ready.trim(), "ready");
 
-        let err = terminate_authorized_pid(KillRequest {
-            pid: child_pid,
-            force: false,
-            escalate: true,
-        })
-        .expect_err("SIGTERM-ignoring child must fail without escalating");
+        let err = terminate_authorized_pids(&[child_pid], false, true)
+            .expect_err("SIGTERM-ignoring child must fail without escalating");
         assert!(
             err.contains("still running") && err.contains("Force"),
             "expected StillRunning with Force hint, got: {err}"
         );
         assert!(child.try_wait().expect("poll child").is_none());
 
-        terminate_authorized_pid(KillRequest {
-            pid: child_pid,
-            force: true,
-            escalate: false,
-        })
-        .expect("force=true must terminate SIGTERM-ignoring child");
+        terminate_authorized_pids(&[child_pid], true, false)
+            .expect("force=true must terminate SIGTERM-ignoring child");
         let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_authorized_pids_errors_when_all_missing_and_succeeds_when_live_plus_exited() {
+        use std::process::Command;
+
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("spawn short-lived process");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        // Single already-exited PID must return Err (ProcessNotFound), not Ok(()).
+        let single_err = terminate_authorized_pids(&[exited_pid], false, false)
+            .expect_err("single exited PID must fail with ProcessNotFound");
+        assert!(
+            single_err.contains("Process not found"),
+            "expected Process not found error, got: {single_err}"
+        );
+
+        // Multi-PID request with one live child + one already-exited sibling must succeed.
+        let mut live_child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child");
+        let live_pid = live_child.id();
+
+        terminate_authorized_pids(&[live_pid, exited_pid], false, false)
+            .expect("multi-PID kill with live child + already-exited sibling should succeed");
+
+        let status = live_child.wait().expect("reap terminated child");
+        assert!(!status.success());
     }
 }
