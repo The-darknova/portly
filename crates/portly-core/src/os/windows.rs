@@ -1,12 +1,21 @@
 use crate::error::CoreError;
+use crate::os::format_tcp_state;
 use crate::process::{build_sysinfo_process_tree, with_refreshed_system, ProcessInfo};
 use crate::socket::{ListeningSocket, Protocol};
-use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
+use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use std::path::Path;
 use std::process::Command;
 use sysinfo::{Pid, ProcessesToUpdate, Users};
 
 pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(false)
+}
+
+pub fn scan_all_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(true)
+}
+
+fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreError> {
     let af_flags = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
     let proto_flags = ProtocolFlags::TCP | ProtocolFlags::UDP;
 
@@ -21,22 +30,21 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
         for s in sockets {
             let (protocol, local_addr, local_port, state_str) = match s.protocol_socket_info {
                 ProtocolSocketInfo::Tcp(tcp) => {
-                    let state_str = format!("{:?}", tcp.state);
-                    if state_str != "Listen" {
+                    if !include_all && tcp.state != TcpState::Listen {
                         continue;
                     }
                     (
                         Protocol::Tcp,
                         tcp.local_addr.to_string(),
                         tcp.local_port,
-                        "LISTEN".to_string(),
+                        format_tcp_state(tcp.state).to_string(),
                     )
                 }
                 ProtocolSocketInfo::Udp(udp) => (
                     Protocol::Udp,
                     udp.local_addr.to_string(),
                     udp.local_port,
-                    "LISTEN".to_string(),
+                    "UNCONN".to_string(),
                 ),
             };
 
