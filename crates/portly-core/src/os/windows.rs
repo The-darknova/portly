@@ -153,6 +153,7 @@ pub fn resolve_process_info_impl(pid: u32) -> Result<ProcessInfo, CoreError> {
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
     let mut cmd = Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string()]);
     if force {
@@ -168,6 +169,7 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
     let flag = if force { "/F " } else { "" };
     let args = format!("{flag}/PID {pid}");
     let ps_cmd = format!("Start-Process taskkill -ArgumentList '{args}' -Verb RunAs -Wait");
