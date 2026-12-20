@@ -187,22 +187,83 @@ fn resolve_macos_cwd_via_lsof(pid: u32) -> Result<String, CoreError> {
     )))
 }
 
-pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    let sig = if force { "-9" } else { "-15" };
-    let status = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .status()?;
+pub fn is_process_running_impl(pid: u32) -> bool {
+    let Ok(target_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
+    }
 
-    if status.success() {
-        Ok(())
+    let mut sys = sysinfo::System::new();
+    let sys_pid = Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+    if let Some(process) = sys.process(sys_pid) {
+        return !matches!(
+            process.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        );
+    }
+
+    // SAFETY: target_pid is verified > 0 and <= i32::MAX, and signal 0 sends no signal.
+    let ret = unsafe { libc::kill(target_pid, 0) };
+    if ret == 0 {
+        true
     } else {
-        Err(CoreError::PermissionDenied(pid))
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(CoreError::TerminationFailed {
+            pid,
+            reason: "refusing to signal protected or current PID".to_string(),
+        });
+    }
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+        pid,
+        reason: format!(
+            "PID exceeds maximum signed 32-bit process ID ({})",
+            i32::MAX
+        ),
+    })?;
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+
+    // SAFETY: target_pid is validated >= 2, <= i32::MAX, and not the current process.
+    let ret = unsafe { libc::kill(target_pid, sig) };
+    if ret == 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
+        Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        _ => Err(CoreError::TerminationFailed {
+            pid,
+            reason: err.to_string(),
+        }),
     }
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(CoreError::TerminationFailed {
+            pid,
+            reason: "refusing to signal protected or current PID".to_string(),
+        });
+    }
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+        pid,
+        reason: format!(
+            "PID exceeds maximum signed 32-bit process ID ({})",
+            i32::MAX
+        ),
+    })?;
     let sig = if force { "-9" } else { "-15" };
-    let script = format!("do shell script \"kill {sig} {pid}\" with administrator privileges");
+    let script =
+        format!("do shell script \"kill {sig} {target_pid}\" with administrator privileges");
 
     let status = Command::new("osascript").args(["-e", &script]).status()?;
 

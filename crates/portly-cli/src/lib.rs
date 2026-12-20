@@ -455,6 +455,21 @@ pub fn handle_conflicts(json: bool) {
     }
 }
 
+fn terminate_target_pid(
+    pid: u32,
+    force: bool,
+    escalate: bool,
+) -> Result<(), portly_core::CoreError> {
+    match portly_core::killer::terminate_process(pid, force) {
+        Ok(()) => Ok(()),
+        Err(portly_core::CoreError::PermissionDenied(_)) if escalate => {
+            println!("Unprivileged termination denied. Retrying with elevation...");
+            portly_core::killer::terminate_with_elevation(pid, force)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     let sockets = match portly_core::os::scan_listening_sockets_impl() {
         Ok(s) => s,
@@ -491,17 +506,40 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         port.to_string().green()
     );
 
-    let res = if escalate {
-        portly_core::killer::terminate_with_elevation(pid, force)
-    } else {
-        portly_core::killer::terminate_process(pid, force).or_else(|_| {
-            println!("Unprivileged termination failed. Retrying with elevation...");
-            portly_core::killer::terminate_with_elevation(pid, force)
-        })
-    };
-
-    match res {
-        Ok(_) => println!("{}", "Process terminated successfully.".green().bold()),
+    match terminate_target_pid(pid, force, escalate) {
+        Ok(()) => println!("{}", "Process terminated successfully.".green().bold()),
+        Err(portly_core::CoreError::StillRunning {
+            pid,
+            signal,
+            waited_ms,
+        }) => {
+            if force {
+                eprintln!(
+                    "{}: Process {} is still running after {} (waited {}ms).",
+                    "Failed to terminate process".red().bold(),
+                    pid,
+                    signal,
+                    waited_ms
+                );
+            } else {
+                eprintln!(
+                    "{}: Process {} is still running after {} (waited {}ms). Retry with --force (-f) to send SIGKILL.",
+                    "Failed to terminate process".red().bold(),
+                    pid,
+                    signal,
+                    waited_ms
+                );
+            }
+            std::process::exit(1);
+        }
+        Err(portly_core::CoreError::PermissionDenied(pid)) => {
+            eprintln!(
+                "{}: Permission denied when terminating PID {}. Retry with --escalate (-e) to use elevated privileges.",
+                "Failed to terminate process".red().bold(),
+                pid
+            );
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
             std::process::exit(1);
@@ -857,5 +895,60 @@ mod tests {
         assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
         assert_eq!(json["cpu_usage"], 2.5);
         assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_target_pid_does_not_escalate_on_missing_or_still_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Nonexistent PID must return ProcessNotFound without invoking elevation even when escalate=true.
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("failed to spawn short-lived child");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        for escalate in [false, true] {
+            let err = terminate_target_pid(exited_pid, false, escalate)
+                .expect_err("exited PID must fail with ProcessNotFound");
+            assert!(
+                matches!(err, portly_core::CoreError::ProcessNotFound(p) if p == exited_pid),
+                "expected ProcessNotFound({exited_pid}) for escalate={escalate}, got: {err:?}"
+            );
+        }
+
+        // SIGTERM-ignoring process must report StillRunning without escalating, then yield to force=true.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn SIGTERM-ignoring child");
+        let child_pid = child.id();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("failed to read ready line");
+        assert_eq!(ready.trim(), "ready");
+
+        let err = terminate_target_pid(child_pid, false, false)
+            .expect_err("SIGTERM-ignoring child must fail with StillRunning");
+        assert!(
+            matches!(
+                err,
+                portly_core::CoreError::StillRunning {
+                    pid,
+                    signal: "SIGTERM",
+                    ..
+                } if pid == child_pid
+            ),
+            "expected StillRunning after SIGTERM, got: {err:?}"
+        );
+        assert!(child.try_wait().expect("poll child").is_none());
+
+        terminate_target_pid(child_pid, true, false)
+            .expect("force=true (SIGKILL) must terminate SIGTERM-ignoring child");
+        let _ = child.wait();
     }
 }
