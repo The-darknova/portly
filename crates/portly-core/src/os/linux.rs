@@ -7,7 +7,7 @@ use crate::socket::{ListeningSocket, Protocol};
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
@@ -446,24 +446,176 @@ fn identify_well_known_system_service(port: u16) -> (Option<String>, Option<Stri
     }
 }
 
-pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    let sig = if force { "-9" } else { "-15" };
-    let status = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .status()?;
+/// Extracts the single-character process state from `/proc/<pid>/stat`,
+/// safely handling process names containing spaces or parentheses.
+pub(crate) fn parse_proc_stat_state(stat_line: &str) -> Option<char> {
+    let rparen = stat_line.rfind(')')?;
+    stat_line[rparen + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
 
-    if status.success() {
-        Ok(())
+pub fn is_process_running_impl(pid: u32) -> bool {
+    let Ok(target_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
+    }
+
+    // Check /proc/<pid>/stat first so zombie ('Z') or dead ('X'/'x') processes
+    // are treated as exited (their sockets and resources are already released
+    // even when their parent has not called waitpid yet).
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(state) = parse_proc_stat_state(&stat) {
+            return !matches!(state, 'Z' | 'X' | 'x');
+        }
+    }
+
+    // Fallback to kill(pid, 0) for processes hidden by hidepid or race windows.
+    // SAFETY: target_pid is verified > 0 and <= i32::MAX, and signal 0 sends no signal.
+    let ret = unsafe { libc::kill(target_pid, 0) };
+    if ret == 0 {
+        true
     } else {
-        Err(CoreError::PermissionDenied(pid))
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+const TRUSTED_KILL_PATHS: &[&str] = &["/usr/bin/kill", "/bin/kill"];
+const TRUSTED_PKEXEC_PATHS: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KillCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// Validates that a target PID is safe to signal on Linux and converts it to `libc::pid_t`.
+fn validate_linux_pid(pid: u32) -> Result<libc::pid_t, CoreError> {
+    crate::killer::validate_pid(pid)?;
+    libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
+        pid,
+        reason: format!(
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
+            i32::MAX
+        ),
+    })
+}
+
+/// Resolves the first existing, executable, non-group/world-writable regular file
+/// from a fixed list of absolute candidate paths without consulting `PATH`.
+pub(crate) fn resolve_trusted_binary(candidates: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        let is_executable = (mode & 0o111) != 0;
+        let is_group_or_world_writable = (mode & 0o022) != 0;
+        if is_executable && !is_group_or_world_writable {
+            return Some(path.to_path_buf());
+        }
+    }
+
+    None
+}
+
+pub(crate) fn build_kill_command(
+    pid: u32,
+    force: bool,
+    kill_candidates: &[&str],
+) -> Result<KillCommandSpec, CoreError> {
+    let target_pid = validate_linux_pid(pid)?;
+    let kill_bin =
+        resolve_trusted_binary(kill_candidates).ok_or_else(|| CoreError::TerminationFailed {
+            pid,
+            reason: format!(
+                "no trusted kill binary found at {}",
+                kill_candidates.join(" or ")
+            ),
+        })?;
+    let sig = if force { "-9" } else { "-15" };
+
+    Ok(KillCommandSpec {
+        program: kill_bin,
+        args: vec![sig.to_string(), target_pid.to_string()],
+    })
+}
+
+pub(crate) fn build_elevated_kill_command(
+    pid: u32,
+    force: bool,
+    pkexec_candidates: &[&str],
+    kill_candidates: &[&str],
+) -> Result<KillCommandSpec, CoreError> {
+    let _target_pid = validate_linux_pid(pid)?;
+    let pkexec_bin =
+        resolve_trusted_binary(pkexec_candidates).ok_or_else(|| CoreError::TerminationFailed {
+            pid,
+            reason: format!(
+                "no trusted pkexec binary found at {}",
+                pkexec_candidates.join(" or ")
+            ),
+        })?;
+    let kill_spec = build_kill_command(pid, force, kill_candidates)?;
+    let kill_bin_str = kill_spec
+        .program
+        .to_str()
+        .ok_or_else(|| CoreError::TerminationFailed {
+            pid,
+            reason: "trusted kill binary path is not valid UTF-8".to_string(),
+        })?;
+
+    let mut args = Vec::with_capacity(1 + kill_spec.args.len());
+    args.push(kill_bin_str.to_string());
+    args.extend(kill_spec.args);
+
+    Ok(KillCommandSpec {
+        program: pkexec_bin,
+        args,
+    })
+}
+
+pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    let target_pid = validate_linux_pid(pid)?;
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+
+    // SAFETY: target_pid is validated to be >= 2, <= i32::MAX, and not the current process.
+    let ret = unsafe { libc::kill(target_pid, sig) };
+    if ret == 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
+        Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        Some(libc::EINVAL) => Err(CoreError::InvalidPid {
+            pid,
+            reason: "OS rejected signal or PID as invalid (EINVAL)".to_string(),
+        }),
+        _ => Err(CoreError::TerminationFailed {
+            pid,
+            reason: err.to_string(),
+        }),
     }
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    let sig = if force { "-9" } else { "-15" };
-    let status = Command::new("pkexec")
-        .args(["kill", sig, &pid.to_string()])
-        .status()?;
+    let spec = build_elevated_kill_command(pid, force, TRUSTED_PKEXEC_PATHS, TRUSTED_KILL_PATHS)?;
+    let status = Command::new(&spec.program).args(&spec.args).status()?;
 
     if status.success() {
         Ok(())
@@ -475,30 +627,59 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
-    // Detect installed terminals on Linux: ghostty, alacritty, kitty, foot, gnome-terminal, xterm
-    let terminals = [
-        "ghostty",
-        "alacritty",
-        "kitty",
-        "foot",
-        "gnome-terminal",
-        "xterm",
-    ];
-    for term in terminals {
-        if which::which(term).is_ok() {
-            let res = match term {
-                "ghostty" | "alacritty" | "kitty" | "foot" => {
-                    Command::new(term).current_dir(path).spawn()
-                }
-                "gnome-terminal" => Command::new(term)
-                    .arg(format!("--working-directory={}", path.display()))
-                    .spawn(),
-                _ => Command::new(term).current_dir(path).spawn(),
-            };
-            if res.is_ok() {
-                return Ok(());
-            }
+const DEFAULT_LINUX_TERMINALS: &[&str] = &[
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+];
+
+pub(crate) fn build_linux_terminal_candidates(preferred_terminal: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        candidates.push(pref.to_string());
+    }
+    for term in DEFAULT_LINUX_TERMINALS {
+        if !candidates.iter().any(|c| c == term) {
+            candidates.push((*term).to_string());
+        }
+    }
+    candidates
+}
+
+fn spawn_linux_terminal(term: &str, path: &Path) -> std::io::Result<std::process::Child> {
+    let base = Path::new(term)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(term);
+    match base {
+        "gnome-terminal" | "xfce4-terminal" => Command::new(term)
+            .arg(format!("--working-directory={}", path.display()))
+            .spawn(),
+        "konsole" => Command::new(term).arg("--workdir").arg(path).spawn(),
+        "wezterm" => Command::new(term)
+            .args(["start", "--cwd"])
+            .arg(path)
+            .spawn(),
+        _ => Command::new(term).current_dir(path).spawn(),
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
+    for term in build_linux_terminal_candidates(preferred_terminal) {
+        if which::which(&term).is_ok() && spawn_linux_terminal(&term, path).is_ok() {
+            return Ok(());
         }
     }
     Err(CoreError::ActionFailed(
@@ -510,6 +691,8 @@ pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn test_parse_proc_net_udp_table_filters_connected_and_keeps_unconnected() {
@@ -587,5 +770,336 @@ mod tests {
 
         drop(client);
         drop(server);
+    }
+
+    #[test]
+    fn test_build_linux_terminal_candidates_prioritizes_preferred_terminal() {
+        let custom = build_linux_terminal_candidates(Some("myterm"));
+        assert_eq!(custom[0], "myterm");
+        assert!(custom.contains(&"ghostty".to_string()));
+
+        // Deduplicates when preferred is already in the built-in list.
+        let builtin = build_linux_terminal_candidates(Some("kitty"));
+        assert_eq!(builtin[0], "kitty");
+        assert_eq!(builtin.iter().filter(|t| t.as_str() == "kitty").count(), 1);
+
+        // Ignores empty / "auto" values.
+        assert_eq!(
+            build_linux_terminal_candidates(Some("auto")),
+            build_linux_terminal_candidates(None)
+        );
+        assert_eq!(
+            build_linux_terminal_candidates(Some("   ")),
+            build_linux_terminal_candidates(None)
+        );
+    }
+
+    #[test]
+    fn test_parse_proc_stat_state_handles_spaces_parens_and_zombie() {
+        assert_eq!(parse_proc_stat_state("1234 (node) S 1 1234"), Some('S'));
+        assert_eq!(
+            parse_proc_stat_state("5678 (Web Content (1)) Z 1 5678"),
+            Some('Z')
+        );
+        assert_eq!(parse_proc_stat_state("9999 (worker) X 1 9999"), Some('X'));
+        assert_eq!(parse_proc_stat_state("malformed"), None);
+    }
+
+    #[test]
+    fn test_is_process_running_impl_current_and_invalid_pids() {
+        assert!(is_process_running_impl(std::process::id()));
+        assert!(!is_process_running_impl(0));
+        assert!(!is_process_running_impl(u32::MAX));
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before UNIX_EPOCH")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "portly_linux_kill_test_{label}_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).expect("failed to create test temp directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_file_with_mode(path: &Path, content: &str, mode: u32) {
+        fs::write(path, content).expect("failed to write test file");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("failed to set test file permissions");
+    }
+
+    #[test]
+    fn test_resolve_trusted_binary_validates_path_type_and_permissions() {
+        let dir = TempDirGuard::new("resolve");
+        let subdir = dir.path().join("subdir");
+        fs::create_dir_all(&subdir).expect("failed to create subdir");
+
+        let non_exec = dir.path().join("non_exec");
+        write_file_with_mode(&non_exec, "#!/bin/sh\n", 0o644);
+
+        let group_writable = dir.path().join("group_writable");
+        write_file_with_mode(&group_writable, "#!/bin/sh\n", 0o775);
+
+        let world_writable = dir.path().join("world_writable");
+        write_file_with_mode(&world_writable, "#!/bin/sh\n", 0o777);
+
+        let safe_bin = dir.path().join("safe_bin");
+        write_file_with_mode(&safe_bin, "#!/bin/sh\n", 0o755);
+
+        // Relative paths, missing paths, directories, non-executables, and writable files are skipped.
+        let candidates = [
+            "kill",
+            "/nonexistent/portly-missing-bin",
+            subdir.to_str().unwrap(),
+            non_exec.to_str().unwrap(),
+            group_writable.to_str().unwrap(),
+            world_writable.to_str().unwrap(),
+            safe_bin.to_str().unwrap(),
+        ];
+
+        assert_eq!(resolve_trusted_binary(&candidates), Some(safe_bin));
+
+        // Returns None when no candidate satisfies security constraints.
+        assert_eq!(
+            resolve_trusted_binary(&[
+                "kill",
+                "/nonexistent/portly-missing-bin",
+                non_exec.to_str().unwrap(),
+                world_writable.to_str().unwrap(),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_build_elevated_kill_command_uses_absolute_paths_and_fallback() {
+        let dir = TempDirGuard::new("elevated_spec");
+        let fake_pkexec = dir.path().join("pkexec");
+        write_file_with_mode(&fake_pkexec, "#!/bin/sh\nexit 0\n", 0o755);
+
+        let target_pid = if std::process::id() == 4242 {
+            4243
+        } else {
+            4242
+        };
+
+        // Default kill candidate resolution must always select an absolute system binary.
+        let spec = build_elevated_kill_command(
+            target_pid,
+            false,
+            &[fake_pkexec.to_str().unwrap()],
+            TRUSTED_KILL_PATHS,
+        )
+        .expect("expected trusted system kill binary");
+        assert!(
+            spec.program.is_absolute(),
+            "pkexec program path must be absolute: {:?}",
+            spec.program
+        );
+        assert_eq!(spec.args.len(), 3);
+        let kill_arg = Path::new(&spec.args[0]);
+        assert!(
+            kill_arg.is_absolute(),
+            "kill binary passed to pkexec must be an absolute path, got: {}",
+            spec.args[0]
+        );
+        assert!(
+            TRUSTED_KILL_PATHS.contains(&spec.args[0].as_str()),
+            "kill binary must be one of the fixed trusted system paths, got: {}",
+            spec.args[0]
+        );
+        assert_eq!(spec.args[1], "-15");
+        assert_eq!(spec.args[2], target_pid.to_string());
+
+        // Forced termination uses -9.
+        let force_spec = build_elevated_kill_command(
+            target_pid,
+            true,
+            &[fake_pkexec.to_str().unwrap()],
+            TRUSTED_KILL_PATHS,
+        )
+        .expect("expected trusted system kill binary for forced kill");
+        assert_eq!(force_spec.args[1], "-9");
+
+        // Fallback to /bin/kill when /usr/bin/kill is unavailable.
+        let fallback_spec = build_elevated_kill_command(
+            target_pid,
+            false,
+            &[fake_pkexec.to_str().unwrap()],
+            &["/nonexistent/usr/bin/kill", "/bin/kill"],
+        )
+        .expect("expected fallback to /bin/kill");
+        assert_eq!(fallback_spec.args[0], "/bin/kill");
+
+        // When real system pkexec is installed, verify default TRUSTED_PKEXEC_PATHS also resolves.
+        if let Some(real_pkexec) = resolve_trusted_binary(TRUSTED_PKEXEC_PATHS) {
+            let real_spec = build_elevated_kill_command(
+                target_pid,
+                false,
+                TRUSTED_PKEXEC_PATHS,
+                TRUSTED_KILL_PATHS,
+            )
+            .expect("expected real system pkexec + kill spec");
+            assert_eq!(real_spec.program, real_pkexec);
+            assert!(real_spec.program.is_absolute());
+            assert!(Path::new(&real_spec.args[0]).is_absolute());
+        }
+    }
+
+    #[test]
+    fn test_build_commands_error_when_no_trusted_binary_exists() {
+        let dir = TempDirGuard::new("missing_bins");
+        let fake_pkexec = dir.path().join("pkexec");
+        write_file_with_mode(&fake_pkexec, "#!/bin/sh\nexit 0\n", 0o755);
+
+        let target_pid = if std::process::id() == 4242 {
+            4243
+        } else {
+            4242
+        };
+
+        let missing_kill = build_kill_command(
+            target_pid,
+            false,
+            &["/nonexistent/usr/bin/kill", "/nonexistent/bin/kill"],
+        )
+        .expect_err("must fail when no trusted kill binary exists");
+        assert!(
+            matches!(missing_kill, CoreError::TerminationFailed { pid, ref reason } if pid == target_pid && reason.contains("no trusted kill binary")),
+            "unexpected error: {missing_kill:?}"
+        );
+
+        let missing_pkexec = build_elevated_kill_command(
+            target_pid,
+            false,
+            &["/nonexistent/usr/bin/pkexec", "/nonexistent/bin/pkexec"],
+            TRUSTED_KILL_PATHS,
+        )
+        .expect_err("must fail when no trusted pkexec binary exists");
+        assert!(
+            matches!(missing_pkexec, CoreError::TerminationFailed { pid, ref reason } if pid == target_pid && reason.contains("no trusted pkexec binary")),
+            "unexpected error: {missing_pkexec:?}"
+        );
+
+        let missing_elev_kill = build_elevated_kill_command(
+            target_pid,
+            false,
+            &[fake_pkexec.to_str().unwrap()],
+            &["/nonexistent/usr/bin/kill", "/nonexistent/bin/kill"],
+        )
+        .expect_err("must fail when no trusted kill binary exists for elevation");
+        assert!(
+            matches!(missing_elev_kill, CoreError::TerminationFailed { pid, ref reason } if pid == target_pid && reason.contains("no trusted kill binary")),
+            "unexpected error: {missing_elev_kill:?}"
+        );
+    }
+
+    #[test]
+    fn test_invalid_pids_rejected_before_command_execution() {
+        let invalid_pids = [
+            0,
+            1,
+            std::process::id(),
+            (i32::MAX as u32) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+
+        for pid in invalid_pids {
+            for force in [false, true] {
+                assert!(
+                    matches!(
+                        build_kill_command(pid, force, TRUSTED_KILL_PATHS),
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
+                    ),
+                    "build_kill_command must reject invalid PID {pid}"
+                );
+                assert!(
+                    matches!(
+                        build_elevated_kill_command(
+                            pid,
+                            force,
+                            TRUSTED_PKEXEC_PATHS,
+                            TRUSTED_KILL_PATHS
+                        ),
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
+                    ),
+                    "build_elevated_kill_command must reject invalid PID {pid}"
+                );
+                assert!(
+                    matches!(
+                        terminate_process_impl(pid, force),
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
+                    ),
+                    "terminate_process_impl must reject invalid PID {pid}"
+                );
+                assert!(
+                    matches!(
+                        terminate_with_elevation_impl(pid, force),
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
+                    ),
+                    "terminate_with_elevation_impl must reject invalid PID {pid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_poisoned_path_kill_is_never_selected_or_executed() {
+        let dir = TempDirGuard::new("poisoned_path");
+        let marker = dir.path().join("hijacked.marker");
+        let poisoned_kill = dir.path().join("kill");
+        write_file_with_mode(
+            &poisoned_kill,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o755,
+        );
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("failed to spawn sleep child");
+        let child_pid = child.id();
+
+        let spec = build_kill_command(child_pid, false, TRUSTED_KILL_PATHS)
+            .expect("failed to build trusted kill command");
+        assert!(spec.program.is_absolute());
+        assert_ne!(spec.program, poisoned_kill);
+
+        // Execute with PATH pointing exclusively to the poisoned directory.
+        let status = Command::new(&spec.program)
+            .args(&spec.args)
+            .env("PATH", dir.path())
+            .status()
+            .expect("failed to execute trusted kill binary");
+        assert!(status.success(), "trusted kill binary should succeed");
+
+        let child_status = child.wait().expect("failed to reap terminated child");
+        assert!(
+            !child_status.success(),
+            "child process should have been terminated by trusted kill"
+        );
+        assert!(
+            !marker.exists(),
+            "poisoned kill script from PATH must never be executed"
+        );
     }
 }
