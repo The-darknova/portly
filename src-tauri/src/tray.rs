@@ -268,6 +268,7 @@ mod tests {
             process_tree: Vec::new(),
             memory_bytes: None,
             cpu_usage: None,
+            container: None,
         }
     }
 

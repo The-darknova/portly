@@ -16,6 +16,16 @@ export interface ProcessAncestor {
   name: string;
 }
 
+export type ContainerRuntime = "docker" | "podman";
+
+export interface ContainerInfo {
+  runtime: ContainerRuntime;
+  id: string;
+  name: string;
+  image?: string | null;
+  container_port?: number | null;
+}
+
 export interface ListeningSocket {
   protocol: Protocol;
   local_address: string;
@@ -32,6 +42,7 @@ export interface ListeningSocket {
   process_tree: ProcessAncestor[];
   memory_bytes: number | null;
   cpu_usage: number | null;
+  container?: ContainerInfo | null;
 }
 
 export interface PortConflict {

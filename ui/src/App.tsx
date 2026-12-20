@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Activity, AlertCircle, Moon, Settings, Sun } from "lucide-react";
 import {
+  ContainerInfo,
   isWebPort,
   ListeningSocket,
   PortConflict,
@@ -302,12 +303,17 @@ export const App: React.FC = () => {
     const mutationGen = ++configGenerationRef.current;
     pendingConfigMutationsRef.current += 1;
     try {
+      let persisted = normalized;
       if (isTauri) {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("save_config", { config: normalized });
+        const updated = await invoke<PortlyConfig>("save_config", { config: normalized });
+        persisted = {
+          ...updated,
+          theme: normalizeTheme(updated.theme),
+        };
       }
       if (mutationGen === configGenerationRef.current) {
-        setConfig((prev) => (areConfigsEqual(prev, normalized) ? prev : normalized));
+        setConfig((prev) => (areConfigsEqual(prev, persisted) ? prev : persisted));
       }
       setErrorMessage(null);
       return true;
@@ -377,13 +383,14 @@ export const App: React.FC = () => {
   };
 
   const handleOpenBrowser = async (port: number) => {
+    const protocol = config.use_https ? "https" : "http";
     if (isTauri) {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("execute_action", {
-        req: { port, action: "browser" },
+        req: { port, protocol, action: "browser" },
       });
     } else {
-      window.open(`http://localhost:${port}`, "_blank");
+      window.open(`${protocol}://localhost:${port}`, "_blank");
     }
   };
 
@@ -438,6 +445,25 @@ export const App: React.FC = () => {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       alert(`Failed to kill process: ${msg}`);
+    }
+  };
+
+  const handleStopContainer = async (container: ContainerInfo, force: boolean) => {
+    try {
+      if (isTauri) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("stop_container", {
+          req: {
+            runtime: container.runtime,
+            container_id: container.id,
+            force,
+          },
+        });
+      }
+      setTimeout(fetchSockets, 500);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      alert(`Failed to stop container: ${msg}`);
     }
   };
 
@@ -507,7 +533,13 @@ export const App: React.FC = () => {
         (s.pid?.toString().includes(q) ?? false) ||
         (s.pids?.some((p) => p.toString().includes(q)) ?? false);
       const cwdMatch = s.cwd?.toLowerCase().includes(q) ?? false;
-      return portMatch || nameMatch || pidMatch || cwdMatch;
+      const containerMatch = s.container
+        ? s.container.name.toLowerCase().includes(q) ||
+          s.container.id.toLowerCase().includes(q) ||
+          s.container.runtime.toLowerCase().includes(q) ||
+          (s.container.image?.toLowerCase().includes(q) ?? false)
+        : false;
+      return portMatch || nameMatch || pidMatch || cwdMatch || containerMatch;
     });
   }, [sockets, activeFilter, conflictSocketKeys, query]);
 
@@ -624,6 +656,7 @@ export const App: React.FC = () => {
           onOpenFolder={handleOpenFolder}
           onOpenEditor={handleOpenEditor}
           onKill={handleKill}
+          onStopContainer={handleStopContainer}
         />
       </main>
 

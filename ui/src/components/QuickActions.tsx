@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Globe, Terminal, FolderOpen, Code2, Trash2, ShieldCheck } from "lucide-react";
-import { ListeningSocket } from "../types";
+import { ContainerInfo, ListeningSocket } from "../types";
 
 interface QuickActionsProps {
   socket: ListeningSocket;
@@ -9,6 +9,7 @@ interface QuickActionsProps {
   onOpenFolder: (path: string) => void;
   onOpenEditor: (path: string) => void;
   onKill: (pid: number, force: boolean, escalate: boolean, pids?: number[]) => Promise<void>;
+  onStopContainer: (container: ContainerInfo, force: boolean) => Promise<void>;
 }
 
 export const QuickActions: React.FC<QuickActionsProps> = ({
@@ -18,6 +19,7 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
   onOpenFolder,
   onOpenEditor,
   onKill,
+  onStopContainer,
 }) => {
   const [confirmKill, setConfirmKill] = useState(false);
   const [isKilling, setIsKilling] = useState(false);
@@ -29,6 +31,17 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
       const targetPids =
         socket.pids && socket.pids.length > 0 ? socket.pids : [socket.pid];
       await onKill(socket.pid, force, escalate, targetPids);
+    } finally {
+      setIsKilling(false);
+      setConfirmKill(false);
+    }
+  };
+
+  const handleStopContainer = async (force: boolean) => {
+    if (!socket.container) return;
+    setIsKilling(true);
+    try {
+      await onStopContainer(socket.container, force);
     } finally {
       setIsKilling(false);
       setConfirmKill(false);
@@ -79,17 +92,52 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
         </button>
       )}
 
-      {/* Kill Process */}
-      {socket.pid && (
+      {/* Kill Process / Stop Container */}
+      {(socket.pid || socket.container) && (
         <div className="relative">
           {!confirmKill ? (
             <button
               onClick={() => setConfirmKill(true)}
-              title="Terminate process"
+              title={
+                socket.container
+                  ? `Stop ${socket.container.runtime} container ${socket.container.name}`
+                  : "Terminate process"
+              }
               className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-transparent hover:border-rose-200 dark:hover:border-rose-800/40 transition-all"
             >
               <Trash2 className="w-4 h-4" />
             </button>
+          ) : socket.container ? (
+            <div className="absolute right-0 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 bg-white dark:bg-slate-900 border border-sky-300 dark:border-sky-800/60 p-1 rounded-lg shadow-xl animate-in fade-in zoom-in-95 duration-100">
+              <span className="text-[11px] text-sky-700 dark:text-sky-300 font-medium px-1">
+                Container?
+              </span>
+              <button
+                disabled={isKilling}
+                onClick={() => handleStopContainer(false)}
+                title={`Gracefully stop ${socket.container.runtime} container`}
+                className="px-2 py-0.5 text-xs bg-rose-600 hover:bg-rose-500 text-white rounded font-medium transition-all"
+              >
+                Stop
+              </button>
+              <button
+                disabled={isKilling}
+                onClick={() => handleStopContainer(true)}
+                title={`Force kill ${socket.container.runtime} container`}
+                className="px-2 py-0.5 text-xs bg-red-700 dark:bg-red-800 hover:bg-red-600 dark:hover:bg-red-700 text-white rounded font-semibold transition-all"
+              >
+                Kill
+              </button>
+              <button
+                disabled={isKilling}
+                onClick={() => setConfirmKill(false)}
+                title="Cancel"
+                aria-label="Cancel container stop confirmation"
+                className="px-1.5 py-0.5 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+              >
+                ✕
+              </button>
+            </div>
           ) : (
             <div className="absolute right-0 top-1/2 -translate-y-1/2 z-30 flex items-center gap-1 bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-800/60 p-1 rounded-lg shadow-xl animate-in fade-in zoom-in-95 duration-100">
               <span className="text-[11px] text-rose-700 dark:text-rose-300 font-medium px-1">Kill?</span>

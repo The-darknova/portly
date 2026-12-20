@@ -1,12 +1,21 @@
 use crate::error::CoreError;
+use crate::os::format_tcp_state;
 use crate::process::{build_sysinfo_process_tree, with_refreshed_system, ProcessInfo};
 use crate::socket::{dedup_and_sort_sockets, normalize_associated_pids, ListeningSocket, Protocol};
-use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
+use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use std::path::Path;
 use std::process::Command;
 use sysinfo::{Pid, ProcessesToUpdate, Users};
 
 pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(false)
+}
+
+pub fn scan_all_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(true)
+}
+
+fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreError> {
     let af_flags = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
     let proto_flags = ProtocolFlags::TCP | ProtocolFlags::UDP;
 
@@ -14,6 +23,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
         .map_err(|e| CoreError::SocketScan(e.to_string()))?;
 
     let users = Users::new_with_refreshed_list();
+    let container_registry = crate::container::ContainerRegistry::discover();
 
     with_refreshed_system(|sys| {
         let mut result = Vec::with_capacity(sockets.len());
@@ -21,22 +31,21 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
         for s in sockets {
             let (protocol, local_addr, local_port, state_str) = match s.protocol_socket_info {
                 ProtocolSocketInfo::Tcp(tcp) => {
-                    let state_str = format!("{:?}", tcp.state);
-                    if state_str != "Listen" {
+                    if !include_all && tcp.state != TcpState::Listen {
                         continue;
                     }
                     (
                         Protocol::Tcp,
                         tcp.local_addr.to_string(),
                         tcp.local_port,
-                        "LISTEN".to_string(),
+                        format_tcp_state(tcp.state).to_string(),
                     )
                 }
                 ProtocolSocketInfo::Udp(udp) => (
                     Protocol::Udp,
                     udp.local_addr.to_string(),
                     udp.local_port,
-                    "LISTEN".to_string(),
+                    "UNCONN".to_string(),
                 ),
             };
 
@@ -89,6 +98,15 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 }
             }
 
+            let container =
+                container_registry.find_for_socket(protocol, &local_addr, local_port, pid);
+            if proc_name.is_none() {
+                if let Some(ref c) = container {
+                    proc_name = Some(c.name.clone());
+                    user = Some(c.runtime.to_string());
+                }
+            }
+
             result.push(ListeningSocket {
                 protocol,
                 local_address: local_addr,
@@ -105,6 +123,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 process_tree,
                 memory_bytes,
                 cpu_usage,
+                container,
             });
         }
 
@@ -190,23 +209,57 @@ fn resolve_macos_cwd_via_lsof(pid: u32) -> Result<String, CoreError> {
     )))
 }
 
-pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "refusing to signal protected or current PID".to_string(),
-        });
+pub fn is_process_running_impl(pid: u32) -> bool {
+    let Ok(target_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
     }
-    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+
+    // Query XNU directly with arg=1 (findzomb=1) so unreaped zombie processes
+    // are returned with pbi_status == SZOMB and treated as exited instead of
+    // falling through to kill(pid, 0) (which returns 0 for zombies).
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let expected_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: target_pid is verified > 0, and info is a valid writable buffer of expected_size bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            target_pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            expected_size,
+        )
+    };
+    if ret == expected_size {
+        // SAFETY: proc_pidinfo wrote a full proc_bsdinfo struct into info.
+        let info = unsafe { info.assume_init() };
+        return info.pbi_status != libc::SZOMB;
+    }
+
+    // Fallback to kill(pid, 0) if proc_pidinfo cannot inspect the process (e.g. sandbox/EPERM).
+    // SAFETY: target_pid is verified > 0 and <= i32::MAX, and signal 0 sends no signal.
+    let kill_ret = unsafe { libc::kill(target_pid, 0) };
+    if kill_ret == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
         pid,
         reason: format!(
-            "PID exceeds maximum signed 32-bit process ID ({})",
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
             i32::MAX
         ),
     })?;
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
 
-    // SAFETY: target_pid is validated >= 2, <= i32::MAX, and not the current process.
+    // SAFETY: target_pid is validated to be >= 2, <= i32::MAX, and not the current process.
     let ret = unsafe { libc::kill(target_pid, sig) };
     if ret == 0 {
         return Ok(());
@@ -216,6 +269,10 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
     match err.raw_os_error() {
         Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
         Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        Some(libc::EINVAL) => Err(CoreError::InvalidPid {
+            pid,
+            reason: "OS rejected signal or PID as invalid (EINVAL)".to_string(),
+        }),
         _ => Err(CoreError::TerminationFailed {
             pid,
             reason: err.to_string(),
@@ -224,8 +281,17 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
+        pid,
+        reason: format!(
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
+            i32::MAX
+        ),
+    })?;
     let sig = if force { "-9" } else { "-15" };
-    let script = format!("do shell script \"kill {sig} {pid}\" with administrator privileges");
+    let script =
+        format!("do shell script \"kill {sig} {target_pid}\" with administrator privileges");
 
     let status = Command::new("osascript").args(["-e", &script]).status()?;
 
@@ -239,27 +305,96 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
+fn map_macos_terminal_app(term: &str) -> &str {
+    match term.to_ascii_lowercase().as_str() {
+        "iterm" | "iterm2" => "iTerm",
+        "ghostty" => "Ghostty",
+        "alacritty" => "Alacritty",
+        "kitty" => "kitty",
+        "wezterm" => "WezTerm",
+        "terminal" => "Terminal",
+        _ => term,
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| CoreError::ActionFailed("Invalid path string".to_string()))?;
 
+    let mut tried: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        let mapped = map_macos_terminal_app(pref);
+        if Command::new("open")
+            .args(["-a", mapped, path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if which::which(pref).is_ok() && Command::new(pref).current_dir(path).spawn().is_ok() {
+            return Ok(());
+        }
+        tried.push(mapped.to_string());
+    }
+
     // Try iTerm2 first if installed, otherwise default macOS Terminal
-    let apps = ["iTerm", "Ghostty", "Alacritty", "Terminal"];
-    for app in apps {
+    for app in ["iTerm", "Ghostty", "Alacritty", "Terminal"] {
+        if tried.iter().any(|t| t.eq_ignore_ascii_case(app)) {
+            continue;
+        }
         if Command::new("open")
             .args(["-a", app, path_str])
-            .spawn()
-            .is_ok()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
         {
             return Ok(());
         }
     }
 
-    Command::new("open")
-        .args(["-a", "Terminal", path_str])
-        .spawn()
-        .map_err(|e| CoreError::ActionFailed(format!("Failed to open Terminal: {e}")))?;
+    Err(CoreError::ActionFailed(
+        "No supported terminal emulator found".to_string(),
+    ))
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_is_process_running_impl_current_invalid_and_zombie() {
+        assert!(is_process_running_impl(std::process::id()));
+        assert!(!is_process_running_impl(0));
+        assert!(!is_process_running_impl(u32::MAX));
+
+        // Verify an unreaped zombie child is reported as not running.
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("failed to spawn sleep child");
+        let child_pid = child.id();
+        assert!(is_process_running_impl(child_pid));
+
+        terminate_process_impl(child_pid, true).expect("SIGKILL should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_process_running_impl(child_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !is_process_running_impl(child_pid),
+            "unreaped zombie child {child_pid} should be reported as not running"
+        );
+
+        let _ = child.wait();
+    }
 }

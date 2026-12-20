@@ -1,3 +1,4 @@
+use crate::container::ContainerInfo;
 use crate::process::ProcessAncestor;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,8 @@ pub struct ListeningSocket {
     pub process_tree: Vec<ProcessAncestor>,
     pub memory_bytes: Option<u64>,
     pub cpu_usage: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerInfo>,
 }
 
 impl ListeningSocket {
@@ -153,6 +156,7 @@ mod tests {
             process_tree: Vec::new(),
             memory_bytes: None,
             cpu_usage: None,
+            container: None,
         }
     }
 
