@@ -22,4 +22,10 @@ pub enum CoreError {
 
     #[error("Quick action failed: {0}")]
     ActionFailed(String),
+
+    #[error("Failed to read config file at {path}: {reason}")]
+    ConfigRead { path: String, reason: String },
+
+    #[error("Invalid config file at {path}: {reason}")]
+    ConfigParse { path: String, reason: String },
 }

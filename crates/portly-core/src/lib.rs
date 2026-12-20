@@ -11,7 +11,8 @@ pub use cli_link::{
     get_cli_link_status, install_cli_link, uninstall_cli_link, CliLinkState, CliLinkStatus,
 };
 pub use config::{
-    get_config_path, load_config, save_config, set_theme, update_config, PortlyConfig, Theme,
+    get_config_path, load_config, save_config, save_config_at, set_theme, try_load_config,
+    try_load_config_at, update_config, update_config_at, PortlyConfig, Theme,
 };
 pub use error::CoreError;
 pub use process::{build_process_tree, ProcessAncestor, ProcessInfo};

@@ -685,11 +685,21 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 }
 
 pub fn handle_config(action: Option<ConfigAction>, json: bool) {
-    let mut config = portly_core::load_config();
     let config_path = portly_core::get_config_path();
 
     match action.unwrap_or(ConfigAction::Show) {
         ConfigAction::Show => {
+            let config = match portly_core::try_load_config() {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{}: {}", "Failed to load config".red().bold(), e);
+                    eprintln!(
+                        "{}: Fix or remove the invalid config file before modifying settings.",
+                        "Hint".yellow().bold()
+                    );
+                    std::process::exit(1);
+                }
+            };
             if json {
                 println!(
                     "{}",
@@ -734,24 +744,27 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             println!("{}", config_path.display());
         }
         ConfigAction::SetEditor { editor } => {
-            config.preferred_editor = Some(editor.clone());
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.preferred_editor = Some(editor.clone());
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
             println!("Preferred editor updated to: {}", editor.green().bold());
         }
         ConfigAction::SetTerminal { terminal } => {
-            config.preferred_terminal = Some(terminal.clone());
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.preferred_terminal = Some(terminal.clone());
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
             println!("Preferred terminal updated to: {}", terminal.green().bold());
         }
         ConfigAction::SetRefresh { interval } => {
-            config.auto_refresh_secs = interval;
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.auto_refresh_secs = interval;
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -761,8 +774,9 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             );
         }
         ConfigAction::SetHttps { enabled } => {
-            config.use_https = enabled;
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.use_https = enabled;
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -772,18 +786,20 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             );
         }
         ConfigAction::Pin { port } => {
-            if !config.pinned_ports.contains(&port) {
-                config.pinned_ports.push(port);
-                if let Err(e) = portly_core::save_config(&config) {
-                    eprintln!("{}: {}", "Failed to save config".red().bold(), e);
-                    std::process::exit(1);
+            if let Err(e) = portly_core::update_config(|cfg| {
+                if !cfg.pinned_ports.contains(&port) {
+                    cfg.pinned_ports.push(port);
                 }
+            }) {
+                eprintln!("{}: {}", "Failed to save config".red().bold(), e);
+                std::process::exit(1);
             }
             println!("Pinned port {}", port.to_string().green().bold());
         }
         ConfigAction::Unpin { port } => {
-            config.pinned_ports.retain(|&p| p != port);
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.pinned_ports.retain(|&p| p != port);
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }

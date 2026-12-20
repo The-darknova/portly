@@ -89,9 +89,9 @@ pub async fn execute_action(req: QuickActionRequest) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_config() -> Result<portly_core::PortlyConfig, String> {
-    tokio::task::spawn_blocking(portly_core::load_config)
+    tokio::task::spawn_blocking(|| portly_core::try_load_config().map_err(|e| e.to_string()))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -146,4 +146,48 @@ pub async fn uninstall_cli_link() -> Result<CliLinkStatus, String> {
     tokio::task::spawn_blocking(|| portly_core::uninstall_cli_link().map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_tauri_config_paths_refuse_to_overwrite_invalid_config() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "portly_tauri_invalid_cfg_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+
+        let original = "pinned_ports = [3000, 8080]\ntheme = \"Light\"\n";
+        std::fs::write(&path, original).expect("write invalid config");
+
+        let load_err = portly_core::try_load_config_at(&path)
+            .map_err(|e| e.to_string())
+            .expect_err("invalid config must return error");
+        assert!(load_err.contains("Invalid config file"));
+        assert!(load_err.contains("Light"));
+
+        let save_err = portly_core::save_config_at(&path, &portly_core::PortlyConfig::default())
+            .map_err(|e| e.to_string())
+            .expect_err("save_config_at must refuse to overwrite invalid config");
+        assert!(save_err.contains("Invalid config file"));
+
+        let pin_err = portly_core::update_config_at(&path, |cfg| {
+            cfg.pinned_ports.push(9000);
+        })
+        .map_err(|e| e.to_string())
+        .expect_err("update_config_at must refuse to overwrite invalid config");
+        assert!(pin_err.contains("Invalid config file"));
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
