@@ -11,6 +11,9 @@ pub enum CoreError {
     #[error("Process error: {0}")]
     Process(String),
 
+    #[error("Invalid PID {pid}: {reason}")]
+    InvalidPid { pid: u32, reason: String },
+
     #[error("Process not found with PID: {0}")]
     ProcessNotFound(u32),
 

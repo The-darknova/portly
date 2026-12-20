@@ -227,22 +227,17 @@ pub fn is_process_running_impl(pid: u32) -> bool {
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "refusing to signal protected or current PID".to_string(),
-        });
-    }
-    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+    crate::killer::validate_pid(pid)?;
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
         pid,
         reason: format!(
-            "PID exceeds maximum signed 32-bit process ID ({})",
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
             i32::MAX
         ),
     })?;
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
 
-    // SAFETY: target_pid is validated >= 2, <= i32::MAX, and not the current process.
+    // SAFETY: target_pid is validated to be >= 2, <= i32::MAX, and not the current process.
     let ret = unsafe { libc::kill(target_pid, sig) };
     if ret == 0 {
         return Ok(());
@@ -252,6 +247,10 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
     match err.raw_os_error() {
         Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
         Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        Some(libc::EINVAL) => Err(CoreError::InvalidPid {
+            pid,
+            reason: "OS rejected signal or PID as invalid (EINVAL)".to_string(),
+        }),
         _ => Err(CoreError::TerminationFailed {
             pid,
             reason: err.to_string(),
@@ -260,16 +259,11 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "refusing to signal protected or current PID".to_string(),
-        });
-    }
-    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+    crate::killer::validate_pid(pid)?;
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
         pid,
         reason: format!(
-            "PID exceeds maximum signed 32-bit process ID ({})",
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
             i32::MAX
         ),
     })?;

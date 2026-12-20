@@ -171,13 +171,7 @@ pub fn is_process_running_impl(pid: u32) -> bool {
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "refusing to signal protected or current PID".to_string(),
-        });
-    }
-
+    crate::killer::validate_pid(pid)?;
     let mut cmd = Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string()]);
     if force {
@@ -208,13 +202,7 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "refusing to signal protected or current PID".to_string(),
-        });
-    }
-
+    crate::killer::validate_pid(pid)?;
     let flag = if force { "/F " } else { "" };
     let args = format!("{flag}/PID {pid}");
     let ps_cmd = format!("Start-Process taskkill -ArgumentList '{args}' -Verb RunAs -Wait");

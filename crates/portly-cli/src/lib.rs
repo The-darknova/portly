@@ -117,7 +117,10 @@ pub enum ConfigAction {
     /// Set default polling refresh interval in seconds
     SetRefresh { interval: u64 },
     /// Set default HTTPS usage (true/false)
-    SetHttps { enabled: bool },
+    SetHttps {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Pin a port to the top of the list
     Pin { port: u16 },
     /// Unpin a port
@@ -499,6 +502,11 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         std::process::exit(1);
     };
 
+    if let Err(e) = portly_core::killer::validate_pid(pid) {
+        eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
+        std::process::exit(1);
+    }
+
     println!(
         "Terminating process {} (PID: {}) on port {}...",
         sock.process_name.as_deref().unwrap_or("unknown").bold(),
@@ -799,8 +807,9 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             );
         }
         ConfigAction::SetHttps { enabled } => {
-            config.use_https = enabled;
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.use_https = enabled;
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -858,6 +867,65 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+    }
+
+    #[test]
+    fn test_cli_command_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_cli_parses_config_set_https_and_rejects_invalid_values() {
+        let enable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "true"]).expect("parse true");
+        assert!(matches!(
+            enable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: true })
+            })
+        ));
+
+        let disable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "false"]).expect("parse false");
+        assert!(matches!(
+            disable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: false })
+            })
+        ));
+
+        let missing_err = Cli::try_parse_from(["portly", "config", "set-https"])
+            .expect_err("missing value for set-https must fail");
+        assert_eq!(
+            missing_err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let invalid_err = Cli::try_parse_from(["portly", "config", "set-https", "notabool"])
+            .expect_err("invalid boolean for set-https must fail");
+        assert_eq!(invalid_err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_cli_parses_and_generates_completions() {
+        let completions_cli =
+            Cli::try_parse_from(["portly", "completions", "bash"]).expect("parse completions bash");
+        assert!(matches!(
+            completions_cli.command,
+            Some(Commands::Completions {
+                shell: clap_complete::Shell::Bash
+            })
+        ));
+
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        clap_complete::generate(clap_complete::Shell::Bash, &mut cmd, "portly", &mut buf);
+        let script = String::from_utf8(buf).expect("completion output should be valid UTF-8");
+        assert!(!script.is_empty(), "completion script should not be empty");
+        assert!(
+            script.contains("set-https"),
+            "completion script should include set-https subcommand"
+        );
     }
 
     #[test]
