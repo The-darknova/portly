@@ -25,6 +25,10 @@ pub enum Commands {
         /// Filter by protocol (tcp or udp)
         #[arg(short, long)]
         proto: Option<String>,
+
+        /// Include connected UDP client sockets and non-listening TCP sockets
+        #[arg(short, long)]
+        all: bool,
     },
     /// Continuously watch active listening ports in the terminal
     Watch {
@@ -132,9 +136,12 @@ pub enum ConfigAction {
 }
 
 pub fn execute_cli_command(cli: Cli) {
-    match cli.command.unwrap_or(Commands::List { proto: None }) {
-        Commands::List { proto } => {
-            handle_list(cli.json, proto);
+    match cli.command.unwrap_or(Commands::List {
+        proto: None,
+        all: false,
+    }) {
+        Commands::List { proto, all } => {
+            handle_list(cli.json, proto, all);
         }
         Commands::Watch { interval, proto } => {
             handle_watch(interval, proto);
@@ -341,8 +348,13 @@ fn print_cli_link_status(status: &portly_core::CliLinkStatus, json: bool) {
     println!("{}", status.message);
 }
 
-pub fn handle_list(json: bool, proto_filter: Option<String>) {
-    let sockets = match portly_core::os::scan_listening_sockets_impl() {
+pub fn handle_list(json: bool, proto_filter: Option<String>, include_all: bool) {
+    let scan_res = if include_all {
+        portly_core::os::scan_all_sockets_impl()
+    } else {
+        portly_core::os::scan_listening_sockets_impl()
+    };
+    let sockets = match scan_res {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{}: {}", "Error scanning sockets".red().bold(), e);
@@ -379,7 +391,7 @@ pub fn handle_watch(interval_secs: u64, proto_filter: Option<String>) {
             "Portly Live Monitor".green().bold(),
             interval_secs
         );
-        handle_list(false, proto_filter.clone());
+        handle_list(false, proto_filter.clone(), false);
         sleep(Duration::from_secs(interval_secs.max(1)));
     }
 }
@@ -717,6 +729,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
         .apply_modifier(UTF8_ROUND_CORNERS)
         .set_header(vec![
             Cell::new("Proto").fg(Color::Cyan),
+            Cell::new("State").fg(Color::DarkCyan),
             Cell::new("Port").fg(Color::Green),
             Cell::new("Process").fg(Color::Yellow),
             Cell::new("PID").fg(Color::Magenta),
@@ -727,6 +740,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
     for s in sockets {
         let proto = format!("{:?}", s.protocol).to_uppercase();
+        let state = s.state.as_str();
         let port = s.local_port.to_string();
         let process_display = format_process_with_metrics(s);
         let pid = s
@@ -745,6 +759,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
         table.add_row(Row::from(vec![
             Cell::new(proto),
+            Cell::new(state).fg(Color::DarkCyan),
             Cell::new(port).fg(Color::Green),
             Cell::new(process_display).fg(Color::Yellow),
             Cell::new(pid).fg(Color::Magenta),
@@ -899,6 +914,16 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+
+        let list_all_cli = Cli::try_parse_from(["portly", "list", "--proto", "udp", "--all"])
+            .expect("parse list --all");
+        assert!(matches!(
+            list_all_cli.command,
+            Some(Commands::List {
+                proto: Some(ref p),
+                all: true
+            }) if p == "udp"
+        ));
     }
 
     #[test]
