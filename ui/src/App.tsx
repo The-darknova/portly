@@ -302,12 +302,17 @@ export const App: React.FC = () => {
     const mutationGen = ++configGenerationRef.current;
     pendingConfigMutationsRef.current += 1;
     try {
+      let persisted = normalized;
       if (isTauri) {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("save_config", { config: normalized });
+        const updated = await invoke<PortlyConfig>("save_config", { config: normalized });
+        persisted = {
+          ...updated,
+          theme: normalizeTheme(updated.theme),
+        };
       }
       if (mutationGen === configGenerationRef.current) {
-        setConfig((prev) => (areConfigsEqual(prev, normalized) ? prev : normalized));
+        setConfig((prev) => (areConfigsEqual(prev, persisted) ? prev : persisted));
       }
       setErrorMessage(null);
       return true;
