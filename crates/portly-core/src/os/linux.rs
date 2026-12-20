@@ -326,42 +326,16 @@ pub(crate) struct KillCommandSpec {
     pub args: Vec<String>,
 }
 
-/// Validates that a target PID is safe to signal on Linux.
-///
-/// Rejects PID 0 (caller process group), PID 1 (init/systemd), the current
-/// Portly process PID, and any value greater than `i32::MAX` (such as
-/// `u32::MAX`, which wraps to `-1` and signals all permitted processes).
-fn validate_linux_pid(pid: u32) -> Result<i32, CoreError> {
-    if pid == 0 {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "invalid PID 0: targets caller process group".to_string(),
-        });
-    }
-
-    if pid == 1 {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "invalid PID 1: cannot terminate system init process".to_string(),
-        });
-    }
-
-    let signed_pid = i32::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+/// Validates that a target PID is safe to signal on Linux and converts it to `libc::pid_t`.
+fn validate_linux_pid(pid: u32) -> Result<libc::pid_t, CoreError> {
+    crate::killer::validate_pid(pid)?;
+    libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
         pid,
         reason: format!(
-            "invalid PID {pid}: exceeds maximum signed 32-bit process ID ({})",
+            "PID exceeds maximum valid signed 32-bit process ID ({})",
             i32::MAX
         ),
-    })?;
-
-    if pid == std::process::id() {
-        return Err(CoreError::TerminationFailed {
-            pid,
-            reason: "invalid PID: cannot terminate current Portly process".to_string(),
-        });
-    }
-
-    Ok(signed_pid)
+    })
 }
 
 /// Resolves the first existing, executable, non-group/world-writable regular file
@@ -419,7 +393,7 @@ pub(crate) fn build_elevated_kill_command(
     pkexec_candidates: &[&str],
     kill_candidates: &[&str],
 ) -> Result<KillCommandSpec, CoreError> {
-    let target_pid = validate_linux_pid(pid)?;
+    let _target_pid = validate_linux_pid(pid)?;
     let pkexec_bin =
         resolve_trusted_binary(pkexec_candidates).ok_or_else(|| CoreError::TerminationFailed {
             pid,
@@ -428,40 +402,47 @@ pub(crate) fn build_elevated_kill_command(
                 pkexec_candidates.join(" or ")
             ),
         })?;
-    let kill_bin =
-        resolve_trusted_binary(kill_candidates).ok_or_else(|| CoreError::TerminationFailed {
-            pid,
-            reason: format!(
-                "no trusted kill binary found at {}",
-                kill_candidates.join(" or ")
-            ),
-        })?;
-    let kill_bin_str = kill_bin
+    let kill_spec = build_kill_command(pid, force, kill_candidates)?;
+    let kill_bin_str = kill_spec
+        .program
         .to_str()
         .ok_or_else(|| CoreError::TerminationFailed {
             pid,
             reason: "trusted kill binary path is not valid UTF-8".to_string(),
         })?;
-    let sig = if force { "-9" } else { "-15" };
+
+    let mut args = Vec::with_capacity(1 + kill_spec.args.len());
+    args.push(kill_bin_str.to_string());
+    args.extend(kill_spec.args);
 
     Ok(KillCommandSpec {
         program: pkexec_bin,
-        args: vec![
-            kill_bin_str.to_string(),
-            sig.to_string(),
-            target_pid.to_string(),
-        ],
+        args,
     })
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    let spec = build_kill_command(pid, force, TRUSTED_KILL_PATHS)?;
-    let status = Command::new(&spec.program).args(&spec.args).status()?;
+    let target_pid = validate_linux_pid(pid)?;
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(CoreError::PermissionDenied(pid))
+    // SAFETY: target_pid is validated to be >= 2, <= i32::MAX, and not the current process.
+    let ret = unsafe { libc::kill(target_pid, sig) };
+    if ret == 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
+        Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        Some(libc::EINVAL) => Err(CoreError::InvalidPid {
+            pid,
+            reason: "OS rejected signal or PID as invalid (EINVAL)".to_string(),
+        }),
+        _ => Err(CoreError::TerminationFailed {
+            pid,
+            reason: err.to_string(),
+        }),
     }
 }
 
@@ -732,7 +713,7 @@ mod tests {
                 assert!(
                     matches!(
                         build_kill_command(pid, force, TRUSTED_KILL_PATHS),
-                        Err(CoreError::TerminationFailed { pid: err_pid, .. }) if err_pid == pid
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
                     ),
                     "build_kill_command must reject invalid PID {pid}"
                 );
@@ -744,21 +725,21 @@ mod tests {
                             TRUSTED_PKEXEC_PATHS,
                             TRUSTED_KILL_PATHS
                         ),
-                        Err(CoreError::TerminationFailed { pid: err_pid, .. }) if err_pid == pid
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
                     ),
                     "build_elevated_kill_command must reject invalid PID {pid}"
                 );
                 assert!(
                     matches!(
                         terminate_process_impl(pid, force),
-                        Err(CoreError::TerminationFailed { pid: err_pid, .. }) if err_pid == pid
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
                     ),
                     "terminate_process_impl must reject invalid PID {pid}"
                 );
                 assert!(
                     matches!(
                         terminate_with_elevation_impl(pid, force),
-                        Err(CoreError::TerminationFailed { pid: err_pid, .. }) if err_pid == pid
+                        Err(CoreError::InvalidPid { pid: err_pid, .. }) if err_pid == pid
                     ),
                     "terminate_with_elevation_impl must reject invalid PID {pid}"
                 );
