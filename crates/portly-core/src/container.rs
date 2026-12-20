@@ -153,10 +153,7 @@ impl ContainerRegistry {
             {
                 return Some(exact.info.clone());
             }
-            if let Some(wild) = bindings
-                .iter()
-                .find(|b| is_wildcard_ip(&b.host_ip) || is_wildcard_ip(norm_local))
-            {
+            if let Some(wild) = bindings.iter().find(|b| is_wildcard_ip(&b.host_ip)) {
                 return Some(wild.info.clone());
             }
         }
@@ -412,8 +409,10 @@ fn run_command_with_timeout(
             None if start.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                // Detach reader threads on timeout so a grandchild that inherited
+                // stdout/stderr cannot block return past the timeout boundary.
+                drop(stdout_handle);
+                drop(stderr_handle);
                 return Err(CoreError::ActionFailed(format!(
                     "Command '{program}' timed out after {}ms",
                     timeout.as_millis()
@@ -457,9 +456,15 @@ mod tests {
         assert_eq!(vnc.image.as_deref(), Some("sandbox-sandbox-desktop"));
         assert_eq!(vnc.container_port, Some(5900));
 
-        // Different specific IP should not match a 127.0.0.1-only published binding
+        // Different specific IP or wildcard host bind must NOT match a 127.0.0.1-only published binding
         assert!(registry
             .find_for_socket(Protocol::Tcp, "192.168.1.50", 5900, None)
+            .is_none());
+        assert!(registry
+            .find_for_socket(Protocol::Tcp, "0.0.0.0", 5900, None)
+            .is_none());
+        assert!(registry
+            .find_for_socket(Protocol::Tcp, "::", 5900, None)
             .is_none());
 
         // Exposed-only port (9000/tcp without ->) must NOT match
@@ -580,6 +585,21 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "timeout guard should terminate hung subprocess quickly"
+        );
+
+        // Even when a grandchild inherits stdout/stderr FDs, timeout must return promptly
+        // without blocking on reader thread joins.
+        let start_gc = Instant::now();
+        let err_gc =
+            run_command_with_timeout("sh", &["-c", "sleep 2 & wait"], Duration::from_millis(100))
+                .expect_err("hung wrapper with grandchild must time out");
+        assert!(
+            err_gc.to_string().contains("timed out"),
+            "expected timeout error, got: {err_gc}"
+        );
+        assert!(
+            start_gc.elapsed() < Duration::from_millis(1200),
+            "timeout must not block waiting on grandchild holding stdout/stderr"
         );
     }
 }
