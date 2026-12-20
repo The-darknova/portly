@@ -26,6 +26,7 @@ fn main() {
             commands::scan_ports,
             commands::detect_conflicts,
             commands::kill_process,
+            commands::stop_container,
             commands::execute_action,
             commands::get_config,
             commands::save_config,

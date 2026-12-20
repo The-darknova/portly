@@ -14,6 +14,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
         .map_err(|e| CoreError::SocketScan(e.to_string()))?;
 
     let users = Users::new_with_refreshed_list();
+    let container_registry = crate::container::ContainerRegistry::discover();
 
     with_refreshed_system(|sys| {
         let mut result = Vec::with_capacity(sockets.len());
@@ -78,6 +79,15 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 }
             }
 
+            let container =
+                container_registry.find_for_socket(protocol, &local_addr, local_port, pid);
+            if proc_name.is_none() {
+                if let Some(ref c) = container {
+                    proc_name = Some(c.name.clone());
+                    user = Some(c.runtime.to_string());
+                }
+            }
+
             result.push(ListeningSocket {
                 protocol,
                 local_address: local_addr,
@@ -93,6 +103,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 process_tree,
                 memory_bytes,
                 cpu_usage,
+                container,
             });
         }
 

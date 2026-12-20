@@ -386,15 +386,28 @@ pub fn handle_find(json: bool, target: &str) {
         }
     };
 
+    let q = target.to_lowercase();
     let matches: Vec<ListeningSocket> = sockets
         .into_iter()
         .filter(|s| {
             s.local_port.to_string() == target
                 || s.process_name
                     .as_deref()
-                    .map(|n| n.to_lowercase().contains(&target.to_lowercase()))
+                    .map(|n| n.to_lowercase().contains(&q))
                     .unwrap_or(false)
                 || s.pid.map(|p| p.to_string() == target).unwrap_or(false)
+                || s.container
+                    .as_ref()
+                    .map(|c| {
+                        c.name.to_lowercase().contains(&q)
+                            || c.id.to_lowercase().contains(&q)
+                            || c.runtime.to_string().contains(&q)
+                            || c.image
+                                .as_deref()
+                                .map(|img| img.to_lowercase().contains(&q))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
         })
         .collect();
 
@@ -474,6 +487,29 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         );
         std::process::exit(1);
     };
+
+    if let Some(ref container) = sock.container {
+        let action_verb = if force { "Force killing" } else { "Stopping" };
+        println!(
+            "{} {} container {} ({}) on port {}...",
+            action_verb,
+            container.runtime.to_string().cyan(),
+            container.name.bold(),
+            container.id.magenta(),
+            port.to_string().green()
+        );
+
+        match portly_core::stop_container(container.runtime, &container.id, force) {
+            Ok(()) => {
+                println!("{}", "Container stopped successfully.".green().bold());
+                return;
+            }
+            Err(e) => {
+                eprintln!("{}: {}", "Failed to stop container".red().bold(), e);
+                std::process::exit(1);
+            }
+        }
+    }
 
     let Some(pid) = sock.pid else {
         eprintln!(
@@ -637,6 +673,19 @@ pub fn format_process_with_metrics(socket: &ListeningSocket) -> String {
     }
 }
 
+pub fn format_process_column(socket: &ListeningSocket) -> String {
+    let base = format_process_with_metrics(socket);
+    if let Some(ref c) = socket.container {
+        if base == "-" || base == c.name {
+            format!("[{}] {}", c.runtime, c.name)
+        } else {
+            format!("{base} [{}: {}]", c.runtime, c.name)
+        }
+    } else {
+        base
+    }
+}
+
 pub fn render_table(sockets: &[ListeningSocket]) {
     let mut table = Table::new();
     table
@@ -655,7 +704,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
     for s in sockets {
         let proto = format!("{:?}", s.protocol).to_uppercase();
         let port = s.local_port.to_string();
-        let process_display = format_process_with_metrics(s);
+        let process_display = format_process_column(s);
         let pid = s
             .pid
             .map(|p| p.to_string())
@@ -848,6 +897,7 @@ mod tests {
             ],
             memory_bytes: Some(50 * 1024 * 1024),
             cpu_usage: Some(2.5),
+            container: None,
         };
 
         assert_eq!(format_process_with_metrics(&sock), "vite (50.0 MB, 2.5%)");
@@ -857,5 +907,44 @@ mod tests {
         assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
         assert_eq!(json["cpu_usage"], 2.5);
         assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
+        assert!(
+            json.get("container").is_none(),
+            "non-container rows should omit container field in JSON"
+        );
+    }
+
+    #[test]
+    fn test_format_process_column_and_json_for_container_socket() {
+        let sock = ListeningSocket {
+            protocol: portly_core::Protocol::Tcp,
+            local_address: "0.0.0.0".to_string(),
+            local_port: 8080,
+            pid: None,
+            process_name: Some("web-app".to_string()),
+            process_path: None,
+            cwd: None,
+            user: Some("docker".to_string()),
+            state: "LISTEN".to_string(),
+            is_elevated: false,
+            parent_pid: None,
+            process_tree: Vec::new(),
+            memory_bytes: None,
+            cpu_usage: None,
+            container: Some(portly_core::ContainerInfo {
+                runtime: portly_core::ContainerRuntime::Docker,
+                id: "18472c5bfd07".to_string(),
+                name: "web-app".to_string(),
+                image: Some("nginx:alpine".to_string()),
+                container_port: Some(80),
+            }),
+        };
+
+        assert_eq!(format_process_column(&sock), "[docker] web-app");
+
+        let json = serde_json::to_value(&sock).unwrap();
+        assert_eq!(json["container"]["runtime"], "docker");
+        assert_eq!(json["container"]["name"], "web-app");
+        assert_eq!(json["container"]["id"], "18472c5bfd07");
+        assert_eq!(json["container"]["container_port"], 80);
     }
 }
