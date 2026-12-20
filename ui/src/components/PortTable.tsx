@@ -9,8 +9,9 @@ import {
   ChevronDown,
   GitBranch,
   ArrowRight,
+  Box,
 } from "lucide-react";
-import { ListeningSocket, ProcessAncestor } from "../types";
+import { ContainerInfo, ListeningSocket, ProcessAncestor } from "../types";
 import { QuickActions } from "./QuickActions";
 
 interface PortTableProps {
@@ -21,7 +22,8 @@ interface PortTableProps {
   onOpenTerminal: (path: string) => void;
   onOpenFolder: (path: string) => void;
   onOpenEditor: (path: string) => void;
-  onKill: (pid: number, force: boolean, escalate: boolean) => Promise<void>;
+  onKill: (pid: number, force: boolean, escalate: boolean, pids?: number[]) => Promise<void>;
+  onStopContainer: (container: ContainerInfo, force: boolean) => Promise<void>;
 }
 
 function formatMemoryMb(bytes: number | null | undefined): string | null {
@@ -44,6 +46,7 @@ export const PortTable: React.FC<PortTableProps> = ({
   onOpenFolder,
   onOpenEditor,
   onKill,
+  onStopContainer,
 }) => {
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
@@ -99,7 +102,11 @@ export const PortTable: React.FC<PortTableProps> = ({
           {sockets.map((socket, idx) => {
             const isTcp = socket.protocol.toLowerCase() === "tcp";
             const isRoot = socket.user === "root" || socket.is_elevated;
-            const rowKey = `${socket.protocol}-${socket.local_address}-${socket.local_port}-${socket.pid ?? idx}`;
+            const pidKey =
+              socket.pids && socket.pids.length > 0
+                ? socket.pids.join(",")
+                : String(socket.pid ?? "none");
+            const rowKey = `${socket.protocol}-${socket.local_address}-${socket.local_port}-${pidKey}-${idx}`;
             const isExpanded = expandedRows.has(rowKey);
             const memLabel = formatMemoryMb(socket.memory_bytes);
             const cpuLabel = formatCpuPercent(socket.cpu_usage);
@@ -177,7 +184,22 @@ export const PortTable: React.FC<PortTableProps> = ({
                   {/* Process Name + Memory RSS (MB) & CPU% */}
                   <td className="py-3 px-3 font-medium text-slate-900 dark:text-slate-200">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {socket.process_name ? (
+                      {socket.container ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/60 text-sky-800 dark:text-sky-300 text-xs font-mono"
+                          title={`${socket.container.runtime} container ${socket.container.id}${
+                            socket.container.image ? ` (${socket.container.image})` : ""
+                          }`}
+                        >
+                          <Box className="w-3 h-3 shrink-0" />
+                          <span className="uppercase text-[10px] font-bold">
+                            {socket.container.runtime}
+                          </span>
+                          <span className="truncate max-w-[140px]">
+                            {socket.container.name}
+                          </span>
+                        </span>
+                      ) : socket.process_name ? (
                         <span
                           className="truncate max-w-[140px]"
                           title={socket.process_path || socket.process_name}
@@ -215,7 +237,19 @@ export const PortTable: React.FC<PortTableProps> = ({
 
                   {/* PID */}
                   <td className="py-3 px-3 font-mono text-xs text-slate-600 dark:text-slate-400">
-                    {socket.pid ?? "-"}
+                    {socket.pids && socket.pids.length > 1 ? (
+                      <div
+                        className="inline-flex items-center gap-1"
+                        title={`Shared listening socket PIDs: ${socket.pids.join(", ")}`}
+                      >
+                        <span>{socket.pid ?? socket.pids[0]}</span>
+                        <span className="px-1 py-0.5 rounded text-[10px] bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/50">
+                          +{socket.pids.length - 1}
+                        </span>
+                      </div>
+                    ) : (
+                      socket.pid ?? "-"
+                    )}
                   </td>
 
                   {/* User / Owner */}
@@ -273,6 +307,7 @@ export const PortTable: React.FC<PortTableProps> = ({
                       onOpenFolder={onOpenFolder}
                       onOpenEditor={onOpenEditor}
                       onKill={onKill}
+                      onStopContainer={onStopContainer}
                     />
                   </td>
                 </tr>

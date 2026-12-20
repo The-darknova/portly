@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod cli_link;
 pub mod config;
+pub mod container;
 pub mod error;
 pub mod killer;
 pub mod os;
@@ -11,13 +12,15 @@ pub use cli_link::{
     get_cli_link_status, install_cli_link, uninstall_cli_link, CliLinkState, CliLinkStatus,
 };
 pub use config::{
-    get_config_path, load_config, save_config, save_config_at, set_theme, try_load_config,
-    try_load_config_at, update_config, update_config_at, PortlyConfig, Theme,
+    get_config_path, load_config, load_config_at, save_config, save_config_at, set_theme,
+    try_load_config, try_load_config_at, update_config, update_config_at, PortlyConfig, Theme,
 };
+pub use container::{stop_container, ContainerInfo, ContainerRegistry, ContainerRuntime};
 pub use error::CoreError;
 pub use process::{build_process_tree, ProcessAncestor, ProcessInfo};
 pub use socket::{
-    detect_port_conflicts, is_web_port, ListeningSocket, PortConflict, Protocol, WEB_PORTS,
+    dedup_and_sort_sockets, detect_port_conflicts, is_web_port, normalize_associated_pids,
+    ListeningSocket, PortConflict, Protocol, WEB_PORTS,
 };
 
 #[cfg(test)]
@@ -231,6 +234,7 @@ mod tests {
             local_address: "0.0.0.0".to_string(),
             local_port: 8080,
             pid: Some(100),
+            pids: vec![100],
             process_name: Some("server1".to_string()),
             process_path: None,
             cwd: None,
@@ -244,12 +248,14 @@ mod tests {
             }],
             memory_bytes: Some(1024 * 1024),
             cpu_usage: Some(0.5),
+            container: None,
         };
         let s2 = ListeningSocket {
             protocol: Protocol::Tcp,
             local_address: "127.0.0.1".to_string(),
             local_port: 8080,
             pid: Some(200),
+            pids: vec![200],
             process_name: Some("server2".to_string()),
             process_path: None,
             cwd: None,
@@ -263,6 +269,7 @@ mod tests {
             }],
             memory_bytes: Some(2 * 1024 * 1024),
             cpu_usage: Some(1.0),
+            container: None,
         };
         let conflicts = detect_port_conflicts(&[s1, s2]);
         assert_eq!(conflicts.len(), 1);
@@ -358,5 +365,8 @@ pinned_ports = [5173]
         assert!(updated.use_https);
 
         let _ = std::fs::remove_file(&path);
+        let mut lock_os = path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let _ = std::fs::remove_file(std::path::PathBuf::from(lock_os));
     }
 }

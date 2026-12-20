@@ -25,6 +25,10 @@ pub enum Commands {
         /// Filter by protocol (tcp or udp)
         #[arg(short, long)]
         proto: Option<String>,
+
+        /// Include connected UDP client sockets and non-listening TCP sockets
+        #[arg(short, long)]
+        all: bool,
     },
     /// Continuously watch active listening ports in the terminal
     Watch {
@@ -60,8 +64,12 @@ pub enum Commands {
         port: Option<u16>,
 
         /// Use HTTPS instead of HTTP
-        #[arg(long)]
+        #[arg(long, conflicts_with = "http")]
         https: bool,
+
+        /// Use HTTP even when use_https is enabled in config
+        #[arg(long, conflicts_with = "https")]
+        http: bool,
     },
     /// Display or open working directory of process listening on port
     Cwd {
@@ -117,7 +125,10 @@ pub enum ConfigAction {
     /// Set default polling refresh interval in seconds
     SetRefresh { interval: u64 },
     /// Set default HTTPS usage (true/false)
-    SetHttps { enabled: bool },
+    SetHttps {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Pin a port to the top of the list
     Pin { port: u16 },
     /// Unpin a port
@@ -125,9 +136,12 @@ pub enum ConfigAction {
 }
 
 pub fn execute_cli_command(cli: Cli) {
-    match cli.command.unwrap_or(Commands::List { proto: None }) {
-        Commands::List { proto } => {
-            handle_list(cli.json, proto);
+    match cli.command.unwrap_or(Commands::List {
+        proto: None,
+        all: false,
+    }) {
+        Commands::List { proto, all } => {
+            handle_list(cli.json, proto, all);
         }
         Commands::Watch { interval, proto } => {
             handle_watch(interval, proto);
@@ -142,8 +156,8 @@ pub fn execute_cli_command(cli: Cli) {
         } => {
             handle_kill(port, force, escalate);
         }
-        Commands::Open { port, https } => {
-            handle_open(port, https);
+        Commands::Open { port, https, http } => {
+            handle_open(port, https, http);
         }
         Commands::Cwd {
             port,
@@ -175,9 +189,47 @@ pub fn execute_cli_command(cli: Cli) {
     }
 }
 
+const GUI_SPAWN_GUARD_ENV: &str = "PORTLY_GUI_SPAWNED";
+
+/// Returns true when two paths refer to the same underlying executable file,
+/// resolving symlinks (including chained symlinks) and comparing filesystem
+/// device/inode identity on Unix (which also catches hardlinks).
+pub(crate) fn is_same_executable(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canon_a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let canon_b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+
+    if cfg!(target_os = "windows") {
+        if canon_a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&canon_b.to_string_lossy())
+        {
+            return true;
+        }
+    } else if canon_a == canon_b {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(&canon_a), std::fs::metadata(&canon_b))
+        {
+            if meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// When the bundled `bin/portly.exe` CLI shim is invoked as `portly` with no arguments,
 /// launch the sibling desktop GUI executable if present. Standalone `portly-cli` skips this.
 pub fn maybe_launch_bundled_gui() -> bool {
+    if std::env::var_os(GUI_SPAWN_GUARD_ENV).is_some() {
+        return false;
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {
         return false;
@@ -210,19 +262,47 @@ fn find_sibling_gui_executable(current_exe: &std::path::Path) -> Option<std::pat
         "portly"
     };
 
-    // Bundled layout on Windows: <INSTDIR>\bin\portly.exe -> <INSTDIR>\portly.exe
-    if let Some(install_root) = current_exe.parent().and_then(|p| p.parent()) {
-        let candidate = install_root.join(bin_name);
-        if candidate.exists() && candidate != current_exe {
+    let resolved_exe =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let mut dirs_to_check = Vec::new();
+    if let Some(parent) = resolved_exe.parent() {
+        dirs_to_check.push(parent.to_path_buf());
+        // Bundled layout on Windows: <INSTDIR>\bin\portly.exe -> <INSTDIR>\portly.exe
+        if let Some(install_root) = parent.parent() {
+            dirs_to_check.push(install_root.to_path_buf());
+        }
+    }
+
+    for dir in dirs_to_check {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() && !is_same_executable(&candidate, &resolved_exe) {
             return Some(candidate);
         }
     }
     None
 }
 
+pub(crate) fn find_path_gui_executable_in_candidates<I>(
+    current_exe: &std::path::Path,
+    candidates: I,
+) -> Option<std::path::PathBuf>
+where
+    I: IntoIterator<Item = std::path::PathBuf>,
+{
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file() && !is_same_executable(candidate, current_exe))
+}
+
+fn find_path_gui_executable(current_exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = which::which_all("portly").ok()?;
+    find_path_gui_executable_in_candidates(current_exe, candidates)
+}
+
 fn spawn_detached_gui(gui_exe: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(gui_exe);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.env(GUI_SPAWN_GUARD_ENV, "1")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     cmd.spawn()?;
@@ -230,8 +310,18 @@ fn spawn_detached_gui(gui_exe: &std::path::Path) -> std::io::Result<()> {
 }
 
 pub fn handle_gui() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(gui_exe) = find_sibling_gui_executable(&exe) {
+    if std::env::var_os(GUI_SPAWN_GUARD_ENV).is_some() {
+        eprintln!(
+            "{}: Portly Desktop GUI binary was not found alongside this CLI (recursive launch prevented).",
+            "Notice".yellow().bold()
+        );
+        std::process::exit(1);
+    }
+
+    let current_exe = std::env::current_exe().ok();
+
+    if let Some(ref exe) = current_exe {
+        if let Some(gui_exe) = find_sibling_gui_executable(exe) {
             match spawn_detached_gui(&gui_exe) {
                 Ok(()) => {
                     println!("Launching Portly Desktop GUI...");
@@ -253,27 +343,29 @@ pub fn handle_gui() {
     {
         if std::process::Command::new("open")
             .args(["-a", "Portly"])
-            .spawn()
-            .is_ok()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
         {
             println!("Launching Portly Desktop GUI...");
             return;
         }
     }
 
-    if let Ok(path_gui) = which::which("portly") {
-        let current = std::env::current_exe().ok();
-        if current.as_ref() != Some(&path_gui)
-            && std::process::Command::new(&path_gui)
+    if let Some(ref exe) = current_exe {
+        if let Some(path_gui) = find_path_gui_executable(exe) {
+            if std::process::Command::new(&path_gui)
                 .arg("gui")
+                .env(GUI_SPAWN_GUARD_ENV, "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .is_ok()
-        {
-            println!("Launching Portly Desktop GUI...");
-            return;
+            {
+                println!("Launching Portly Desktop GUI...");
+                return;
+            }
         }
     }
 
@@ -334,8 +426,13 @@ fn print_cli_link_status(status: &portly_core::CliLinkStatus, json: bool) {
     println!("{}", status.message);
 }
 
-pub fn handle_list(json: bool, proto_filter: Option<String>) {
-    let sockets = match portly_core::os::scan_listening_sockets_impl() {
+pub fn handle_list(json: bool, proto_filter: Option<String>, include_all: bool) {
+    let scan_res = if include_all {
+        portly_core::os::scan_all_sockets_impl()
+    } else {
+        portly_core::os::scan_listening_sockets_impl()
+    };
+    let sockets = match scan_res {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{}: {}", "Error scanning sockets".red().bold(), e);
@@ -372,7 +469,7 @@ pub fn handle_watch(interval_secs: u64, proto_filter: Option<String>) {
             "Portly Live Monitor".green().bold(),
             interval_secs
         );
-        handle_list(false, proto_filter.clone());
+        handle_list(false, proto_filter.clone(), false);
         sleep(Duration::from_secs(interval_secs.max(1)));
     }
 }
@@ -386,15 +483,28 @@ pub fn handle_find(json: bool, target: &str) {
         }
     };
 
+    let q = target.to_lowercase();
     let matches: Vec<ListeningSocket> = sockets
         .into_iter()
         .filter(|s| {
             s.local_port.to_string() == target
                 || s.process_name
                     .as_deref()
-                    .map(|n| n.to_lowercase().contains(&target.to_lowercase()))
+                    .map(|n| n.to_lowercase().contains(&q))
                     .unwrap_or(false)
-                || s.pid.map(|p| p.to_string() == target).unwrap_or(false)
+                || s.all_pids().into_iter().any(|p| p.to_string() == target)
+                || s.container
+                    .as_ref()
+                    .map(|c| {
+                        c.name.to_lowercase().contains(&q)
+                            || c.id.to_lowercase().contains(&q)
+                            || c.runtime.to_string().contains(&q)
+                            || c.image
+                                .as_deref()
+                                .map(|img| img.to_lowercase().contains(&q))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
         })
         .collect();
 
@@ -455,6 +565,53 @@ pub fn handle_conflicts(json: bool) {
     }
 }
 
+fn collect_port_target_pids(sockets: &[ListeningSocket], port: u16) -> Vec<u32> {
+    let raw: Vec<u32> = sockets
+        .iter()
+        .filter(|s| s.local_port == port)
+        .flat_map(|s| s.all_pids())
+        .collect();
+    portly_core::normalize_associated_pids(&raw)
+}
+
+fn wait_until_port_is_free(port: u16, timeout: Duration) -> Option<Vec<u32>> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(sockets) = portly_core::os::scan_listening_sockets_impl() {
+            let remaining_sockets: Vec<&ListeningSocket> =
+                sockets.iter().filter(|s| s.local_port == port).collect();
+            if remaining_sockets.is_empty() {
+                return None;
+            }
+            if start.elapsed() >= timeout {
+                let raw: Vec<u32> = remaining_sockets
+                    .into_iter()
+                    .flat_map(|s| s.all_pids())
+                    .collect();
+                return Some(portly_core::normalize_associated_pids(&raw));
+            }
+        } else if start.elapsed() >= timeout {
+            return None;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn terminate_target_pid(
+    pid: u32,
+    force: bool,
+    escalate: bool,
+) -> Result<(), portly_core::CoreError> {
+    match portly_core::killer::terminate_process(pid, force) {
+        Ok(()) => Ok(()),
+        Err(portly_core::CoreError::PermissionDenied(_)) if escalate => {
+            println!("Unprivileged termination denied for PID {pid}. Retrying with elevation...");
+            portly_core::killer::terminate_with_elevation(pid, force)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     let sockets = match portly_core::os::scan_listening_sockets_impl() {
         Ok(s) => s,
@@ -464,52 +621,176 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         }
     };
 
-    let target_sock = sockets.into_iter().find(|s| s.local_port == port);
+    let matching: Vec<&ListeningSocket> = sockets.iter().filter(|s| s.local_port == port).collect();
 
-    let Some(sock) = target_sock else {
+    if matching.is_empty() {
         eprintln!(
             "{}: No process found listening on port {}",
             "Error".red().bold(),
             port
         );
         std::process::exit(1);
-    };
+    }
 
-    let Some(pid) = sock.pid else {
+    if let Some(container) = matching.iter().find_map(|s| s.container.as_ref()) {
+        let action_verb = if force { "Force killing" } else { "Stopping" };
+        println!(
+            "{} {} container {} ({}) on port {}...",
+            action_verb,
+            container.runtime.to_string().cyan(),
+            container.name.bold(),
+            container.id.magenta(),
+            port.to_string().green()
+        );
+
+        match portly_core::stop_container(container.runtime, &container.id, force) {
+            Ok(()) => {
+                println!("{}", "Container stopped successfully.".green().bold());
+                return;
+            }
+            Err(e) => {
+                eprintln!("{}: {}", "Failed to stop container".red().bold(), e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let target_pids = collect_port_target_pids(&sockets, port);
+
+    if target_pids.is_empty() {
         eprintln!(
             "{}: Found port {} but could not determine PID (elevated process?)",
             "Error".red().bold(),
             port
         );
         std::process::exit(1);
-    };
+    }
 
-    println!(
-        "Terminating process {} (PID: {}) on port {}...",
-        sock.process_name.as_deref().unwrap_or("unknown").bold(),
-        pid.to_string().cyan(),
-        port.to_string().green()
-    );
-
-    let res = if escalate {
-        portly_core::killer::terminate_with_elevation(pid, force)
-    } else {
-        portly_core::killer::terminate_process(pid, force).or_else(|_| {
-            println!("Unprivileged termination failed. Retrying with elevation...");
-            portly_core::killer::terminate_with_elevation(pid, force)
-        })
-    };
-
-    match res {
-        Ok(_) => println!("{}", "Process terminated successfully.".green().bold()),
-        Err(e) => {
+    for &pid in &target_pids {
+        if let Err(e) = portly_core::killer::validate_pid(pid) {
             eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
             std::process::exit(1);
         }
     }
+
+    if target_pids.len() == 1 {
+        let pid = target_pids[0];
+        let proc_name = matching[0].process_name.as_deref().unwrap_or("unknown");
+        println!(
+            "Terminating process {} (PID: {}) on port {}...",
+            proc_name.bold(),
+            pid.to_string().cyan(),
+            port.to_string().green()
+        );
+    } else {
+        let pid_list = target_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "Terminating {} processes holding port {} (PIDs: {})...",
+            target_pids.len().to_string().bold(),
+            port.to_string().green(),
+            pid_list.cyan()
+        );
+    }
+
+    let mut errors: Vec<(u32, portly_core::CoreError)> = Vec::new();
+    for &pid in &target_pids {
+        let res = match terminate_target_pid(pid, force, escalate) {
+            Ok(()) => Ok(()),
+            // A worker process may have already exited when its master was signaled first.
+            Err(portly_core::CoreError::ProcessNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(err) = res {
+            errors.push((pid, err));
+        }
+    }
+
+    if !errors.is_empty() {
+        for (pid, err) in &errors {
+            match err {
+                portly_core::CoreError::StillRunning {
+                    pid,
+                    signal,
+                    waited_ms,
+                } => {
+                    if force {
+                        eprintln!(
+                            "{}: Process {} is still running after {} (waited {}ms).",
+                            "Failed to terminate process".red().bold(),
+                            pid,
+                            signal,
+                            waited_ms
+                        );
+                    } else {
+                        eprintln!(
+                            "{}: Process {} is still running after {} (waited {}ms). Retry with --force (-f) to send SIGKILL.",
+                            "Failed to terminate process".red().bold(),
+                            pid,
+                            signal,
+                            waited_ms
+                        );
+                    }
+                }
+                portly_core::CoreError::PermissionDenied(pid) => {
+                    eprintln!(
+                        "{}: Permission denied when terminating PID {}. Retry with --escalate (-e) to use elevated privileges.",
+                        "Failed to terminate process".red().bold(),
+                        pid
+                    );
+                }
+                other => {
+                    eprintln!(
+                        "{} (PID {}): {}",
+                        "Failed to terminate process".red().bold(),
+                        pid,
+                        other
+                    );
+                }
+            }
+        }
+        std::process::exit(1);
+    }
+
+    if let Some(remaining) = wait_until_port_is_free(port, Duration::from_secs(2)) {
+        let rem_str = if remaining.is_empty() {
+            "unknown/elevated".to_string()
+        } else {
+            remaining
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        eprintln!(
+            "{}: Port {} is still listening (remaining PIDs: {}). Retry with --force (-f) if processes ignore SIGTERM.",
+            "Failed to free port".red().bold(),
+            port,
+            rem_str
+        );
+        std::process::exit(1);
+    }
+
+    if target_pids.len() == 1 {
+        println!("{}", "Process terminated successfully.".green().bold());
+    } else {
+        println!(
+            "{}",
+            format!(
+                "All {} processes terminated; port {} is now free.",
+                target_pids.len(),
+                port
+            )
+            .green()
+            .bold()
+        );
+    }
 }
 
-pub fn handle_open(port: Option<u16>, https: bool) {
+pub fn handle_open(port: Option<u16>, https: bool, http: bool) {
     let target_port = match port {
         Some(p) => p,
         None => {
@@ -561,11 +842,19 @@ pub fn handle_open(port: Option<u16>, https: bool) {
         }
     }
 
-    println!(
-        "Opening port {} in default browser...",
-        target_port.to_string().green().bold()
-    );
-    if let Err(e) = portly_core::actions::open_in_browser(target_port, https) {
+    let protocol_override = if https {
+        Some("https")
+    } else if http {
+        Some("http")
+    } else {
+        None
+    };
+    let cfg = portly_core::load_config();
+    let use_https = portly_core::actions::resolve_use_https(protocol_override, cfg.use_https);
+    let url = portly_core::actions::build_browser_url(target_port, use_https);
+
+    println!("Opening {} in default browser...", url.green().bold());
+    if let Err(e) = portly_core::actions::open_in_browser(target_port, use_https) {
         eprintln!("{}: {}", "Failed to open browser".red().bold(), e);
         std::process::exit(1);
     }
@@ -602,22 +891,37 @@ pub fn handle_cwd(port: u16, terminal: bool, editor: bool, reveal: bool) {
 
     println!("Working directory: {}", cwd.cyan().bold());
 
+    let cfg = portly_core::load_config();
+    let mut had_error = false;
+
     if terminal {
-        if let Err(e) = portly_core::actions::open_directory_in_terminal(&cwd) {
+        if let Err(e) = portly_core::actions::open_directory_in_terminal(
+            &cwd,
+            cfg.preferred_terminal.as_deref(),
+        ) {
             eprintln!("{}: {}", "Failed to open terminal".red().bold(), e);
+            had_error = true;
         }
     }
 
     if editor {
-        if let Err(e) = portly_core::actions::open_directory_in_editor(&cwd, None) {
+        if let Err(e) =
+            portly_core::actions::open_directory_in_editor(&cwd, cfg.preferred_editor.as_deref())
+        {
             eprintln!("{}: {}", "Failed to open code editor".red().bold(), e);
+            had_error = true;
         }
     }
 
     if reveal {
         if let Err(e) = portly_core::actions::open_directory_in_file_manager(&cwd) {
             eprintln!("{}: {}", "Failed to reveal directory".red().bold(), e);
+            had_error = true;
         }
+    }
+
+    if had_error {
+        std::process::exit(1);
     }
 }
 
@@ -637,6 +941,40 @@ pub fn format_process_with_metrics(socket: &ListeningSocket) -> String {
     }
 }
 
+pub fn format_pids_column(socket: &ListeningSocket) -> String {
+    let pids = socket.all_pids();
+    match pids.len() {
+        0 => "-".to_string(),
+        1 => pids[0].to_string(),
+        2..=4 => pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        n => {
+            let head = pids[..3]
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head} (+{})", n - 3)
+        }
+    }
+}
+
+pub fn format_process_column(socket: &ListeningSocket) -> String {
+    let base = format_process_with_metrics(socket);
+    if let Some(ref c) = socket.container {
+        if base == "-" || base == c.name {
+            format!("[{}] {}", c.runtime, c.name)
+        } else {
+            format!("{base} [{}: {}]", c.runtime, c.name)
+        }
+    } else {
+        base
+    }
+}
+
 pub fn render_table(sockets: &[ListeningSocket]) {
     let mut table = Table::new();
     table
@@ -644,6 +982,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
         .apply_modifier(UTF8_ROUND_CORNERS)
         .set_header(vec![
             Cell::new("Proto").fg(Color::Cyan),
+            Cell::new("State").fg(Color::DarkCyan),
             Cell::new("Port").fg(Color::Green),
             Cell::new("Process").fg(Color::Yellow),
             Cell::new("PID").fg(Color::Magenta),
@@ -654,12 +993,10 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
     for s in sockets {
         let proto = format!("{:?}", s.protocol).to_uppercase();
+        let state = s.state.as_str();
         let port = s.local_port.to_string();
-        let process_display = format_process_with_metrics(s);
-        let pid = s
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let process_display = format_process_column(s);
+        let pid = format_pids_column(s);
         let user = s.user.as_deref().unwrap_or("-");
         let cwd = s.cwd.as_deref().unwrap_or("-");
         let addr = &s.local_address;
@@ -672,6 +1009,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
         table.add_row(Row::from(vec![
             Cell::new(proto),
+            Cell::new(state).fg(Color::DarkCyan),
             Cell::new(port).fg(Color::Green),
             Cell::new(process_display).fg(Color::Yellow),
             Cell::new(pid).fg(Color::Magenta),
@@ -836,6 +1174,113 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+
+        let list_all_cli = Cli::try_parse_from(["portly", "list", "--proto", "udp", "--all"])
+            .expect("parse list --all");
+        assert!(matches!(
+            list_all_cli.command,
+            Some(Commands::List {
+                proto: Some(ref p),
+                all: true
+            }) if p == "udp"
+        ));
+    }
+
+    #[test]
+    fn test_cli_parses_open_https_and_http_flags() {
+        let default_open = Cli::try_parse_from(["portly", "open", "3000"]).unwrap();
+        assert!(matches!(
+            default_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: false
+            })
+        ));
+
+        let https_open = Cli::try_parse_from(["portly", "open", "3000", "--https"]).unwrap();
+        assert!(matches!(
+            https_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: true,
+                http: false
+            })
+        ));
+
+        let http_open = Cli::try_parse_from(["portly", "open", "3000", "--http"]).unwrap();
+        assert!(matches!(
+            http_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: true
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["portly", "open", "3000", "--https", "--http"]).is_err(),
+            "--https and --http must conflict"
+        );
+    }
+
+    #[test]
+    fn test_cli_command_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_cli_parses_config_set_https_and_rejects_invalid_values() {
+        let enable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "true"]).expect("parse true");
+        assert!(matches!(
+            enable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: true })
+            })
+        ));
+
+        let disable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "false"]).expect("parse false");
+        assert!(matches!(
+            disable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: false })
+            })
+        ));
+
+        let missing_err = Cli::try_parse_from(["portly", "config", "set-https"])
+            .expect_err("missing value for set-https must fail");
+        assert_eq!(
+            missing_err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let invalid_err = Cli::try_parse_from(["portly", "config", "set-https", "notabool"])
+            .expect_err("invalid boolean for set-https must fail");
+        assert_eq!(invalid_err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_cli_parses_and_generates_completions() {
+        let completions_cli =
+            Cli::try_parse_from(["portly", "completions", "bash"]).expect("parse completions bash");
+        assert!(matches!(
+            completions_cli.command,
+            Some(Commands::Completions {
+                shell: clap_complete::Shell::Bash
+            })
+        ));
+
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        clap_complete::generate(clap_complete::Shell::Bash, &mut cmd, "portly", &mut buf);
+        let script = String::from_utf8(buf).expect("completion output should be valid UTF-8");
+        assert!(!script.is_empty(), "completion script should not be empty");
+        assert!(
+            script.contains("set-https"),
+            "completion script should include set-https subcommand"
+        );
     }
 
     #[test]
@@ -845,6 +1290,7 @@ mod tests {
             local_address: "127.0.0.1".to_string(),
             local_port: 5173,
             pid: Some(4321),
+            pids: vec![4321],
             process_name: Some("vite".to_string()),
             process_path: Some("/usr/bin/vite".to_string()),
             cwd: Some("/tmp/app".to_string()),
@@ -864,6 +1310,7 @@ mod tests {
             ],
             memory_bytes: Some(50 * 1024 * 1024),
             cpu_usage: Some(2.5),
+            container: None,
         };
 
         assert_eq!(format_process_with_metrics(&sock), "vite (50.0 MB, 2.5%)");
@@ -873,5 +1320,194 @@ mod tests {
         assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
         assert_eq!(json["cpu_usage"], 2.5);
         assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
+        assert_eq!(json["pids"], serde_json::json!([4321]));
+        assert!(
+            json.get("container").is_none(),
+            "non-container rows should omit container field in JSON"
+        );
+    }
+
+    #[test]
+    fn test_format_pids_column_and_collect_port_target_pids() {
+        let mut sock = ListeningSocket {
+            protocol: portly_core::Protocol::Tcp,
+            local_address: "127.0.0.1".to_string(),
+            local_port: 18090,
+            pid: Some(9958),
+            pids: vec![9958, 9959, 9960, 9961],
+            process_name: Some("python3".to_string()),
+            process_path: None,
+            cwd: None,
+            user: None,
+            state: "LISTEN".to_string(),
+            is_elevated: false,
+            parent_pid: None,
+            process_tree: Vec::new(),
+            memory_bytes: None,
+            cpu_usage: None,
+            container: None,
+        };
+        assert_eq!(format_pids_column(&sock), "9958, 9959, 9960, 9961");
+
+        sock.pids.push(9962);
+        assert_eq!(format_pids_column(&sock), "9958, 9959, 9960 (+2)");
+
+        let sock2 = ListeningSocket {
+            pid: Some(9963),
+            pids: vec![9963],
+            ..sock.clone()
+        };
+        assert_eq!(
+            collect_port_target_pids(&[sock, sock2], 18090),
+            vec![9958, 9959, 9960, 9961, 9962, 9963]
+        );
+    }
+
+    #[test]
+    fn test_format_process_column_and_json_for_container_socket() {
+        let sock = ListeningSocket {
+            protocol: portly_core::Protocol::Tcp,
+            local_address: "0.0.0.0".to_string(),
+            local_port: 8080,
+            pid: None,
+            pids: Vec::new(),
+            process_name: Some("web-app".to_string()),
+            process_path: None,
+            cwd: None,
+            user: Some("docker".to_string()),
+            state: "LISTEN".to_string(),
+            is_elevated: false,
+            parent_pid: None,
+            process_tree: Vec::new(),
+            memory_bytes: None,
+            cpu_usage: None,
+            container: Some(portly_core::ContainerInfo {
+                runtime: portly_core::ContainerRuntime::Docker,
+                id: "18472c5bfd07".to_string(),
+                name: "web-app".to_string(),
+                image: Some("nginx:alpine".to_string()),
+                container_port: Some(80),
+            }),
+        };
+
+        assert_eq!(format_process_column(&sock), "[docker] web-app");
+
+        let json = serde_json::to_value(&sock).unwrap();
+        assert_eq!(json["container"]["runtime"], "docker");
+        assert_eq!(json["container"]["name"], "web-app");
+        assert_eq!(json["container"]["id"], "18472c5bfd07");
+        assert_eq!(json["container"]["container_port"], 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_target_pid_does_not_escalate_on_missing_or_still_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Nonexistent PID must return ProcessNotFound without invoking elevation even when escalate=true.
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("failed to spawn short-lived child");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        for escalate in [false, true] {
+            let err = terminate_target_pid(exited_pid, false, escalate)
+                .expect_err("exited PID must fail with ProcessNotFound");
+            assert!(
+                matches!(err, portly_core::CoreError::ProcessNotFound(p) if p == exited_pid),
+                "expected ProcessNotFound({exited_pid}) for escalate={escalate}, got: {err:?}"
+            );
+        }
+
+        // SIGTERM-ignoring process must report StillRunning without escalating, then yield to force=true.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn SIGTERM-ignoring child");
+        let child_pid = child.id();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("failed to read ready line");
+        assert_eq!(ready.trim(), "ready");
+
+        let err = terminate_target_pid(child_pid, false, false)
+            .expect_err("SIGTERM-ignoring child must fail with StillRunning");
+        assert!(
+            matches!(
+                err,
+                portly_core::CoreError::StillRunning {
+                    pid,
+                    signal: "SIGTERM",
+                    ..
+                } if pid == child_pid
+            ),
+            "expected StillRunning after SIGTERM, got: {err:?}"
+        );
+        assert!(child.try_wait().expect("poll child").is_none());
+
+        terminate_target_pid(child_pid, true, false)
+            .expect("force=true (SIGKILL) must terminate SIGTERM-ignoring child");
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gui_executable_identity_rejects_symlinks_chained_symlinks_and_hardlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "portly_gui_identity_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let current = std::env::current_exe().unwrap();
+        let direct_link = dir.join("portly");
+        symlink(&current, &direct_link).unwrap();
+
+        let chained_link = dir.join("portly_chained");
+        symlink(&direct_link, &chained_link).unwrap();
+
+        let distinct_bin = dir.join("portly_distinct");
+        std::fs::write(&distinct_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Hardlink to a file in the same temp dir (guaranteed same filesystem).
+        let hardlink_target = dir.join("cli_copy");
+        std::fs::write(&hardlink_target, "#!/bin/sh\nexit 0\n").unwrap();
+        let hardlink = dir.join("portly_hardlink");
+        std::fs::hard_link(&hardlink_target, &hardlink).unwrap();
+
+        assert!(is_same_executable(&current, &direct_link));
+        assert!(is_same_executable(&current, &chained_link));
+        assert!(is_same_executable(&hardlink_target, &hardlink));
+        assert!(!is_same_executable(&current, &distinct_bin));
+
+        // PATH candidate resolution skips symlinks to self and picks distinct binary later on PATH.
+        assert_eq!(
+            find_path_gui_executable_in_candidates(
+                &current,
+                vec![direct_link.clone(), chained_link.clone()]
+            ),
+            None
+        );
+        assert_eq!(
+            find_path_gui_executable_in_candidates(
+                &current,
+                vec![direct_link, chained_link, distinct_bin.clone()]
+            ),
+            Some(distinct_bin)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

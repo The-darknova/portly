@@ -257,6 +257,7 @@ mod tests {
             local_address: "127.0.0.1".to_string(),
             local_port: port,
             pid: Some(1000 + u32::from(port)),
+            pids: vec![1000 + u32::from(port)],
             process_name: name.map(ToOwned::to_owned),
             process_path: None,
             cwd: None,
@@ -267,6 +268,7 @@ mod tests {
             process_tree: Vec::new(),
             memory_bytes: None,
             cpu_usage: None,
+            container: None,
         }
     }
 
