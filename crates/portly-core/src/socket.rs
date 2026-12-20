@@ -30,14 +30,15 @@ pub fn normalize_associated_pids(raw_pids: &[u32]) -> Vec<u32> {
     pids
 }
 
-/// Deduplicates identical `(protocol, local_address, local_port, pids)` rows
-/// and sorts sockets deterministically by `(local_port, protocol, local_address, pid, pids)`.
+/// Deduplicates identical `(protocol, local_address, local_port, state, pids)` rows
+/// and sorts sockets deterministically by `(local_port, protocol, local_address, state, pid, pids)`.
 pub fn dedup_and_sort_sockets(sockets: &mut Vec<ListeningSocket>) {
     sockets.sort_by(|a, b| {
         a.local_port
             .cmp(&b.local_port)
             .then_with(|| a.protocol.cmp(&b.protocol))
             .then_with(|| a.local_address.cmp(&b.local_address))
+            .then_with(|| a.state.cmp(&b.state))
             .then_with(|| a.pid.cmp(&b.pid))
             .then_with(|| a.pids.cmp(&b.pids))
     });
@@ -45,6 +46,7 @@ pub fn dedup_and_sort_sockets(sockets: &mut Vec<ListeningSocket>) {
         a.protocol == b.protocol
             && a.local_address == b.local_address
             && a.local_port == b.local_port
+            && a.state == b.state
             && a.pid == b.pid
             && a.pids == b.pids
     });
@@ -198,5 +200,24 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].distinct_pids, vec![2001, 2002]);
         assert!(!conflicts[0].has_address_collision);
+    }
+
+    #[test]
+    fn test_dedup_and_sort_sockets_preserves_distinct_states() {
+        let listen = make_socket("127.0.0.1", 8080, &[3001]);
+        let mut established = make_socket("127.0.0.1", 8080, &[3001]);
+        established.state = "ESTABLISHED".to_string();
+        let dup_listen = make_socket("127.0.0.1", 8080, &[3001]);
+
+        let mut sockets = vec![listen, established, dup_listen];
+        dedup_and_sort_sockets(&mut sockets);
+
+        assert_eq!(
+            sockets.len(),
+            2,
+            "sockets with different states on the same endpoint and PID must both be preserved"
+        );
+        assert_eq!(sockets[0].state, "ESTABLISHED");
+        assert_eq!(sockets[1].state, "LISTEN");
     }
 }
