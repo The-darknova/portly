@@ -82,13 +82,19 @@ pub async fn kill_process(req: KillRequest) -> Result<(), String> {
 pub async fn execute_action(req: QuickActionRequest) -> Result<(), String> {
     tokio::task::spawn_blocking(move || match req.action.as_str() {
         "browser" => {
-            let use_https = req.protocol.as_deref() == Some("https");
+            let cfg = portly_core::load_config();
+            let use_https =
+                portly_core::actions::resolve_use_https(req.protocol.as_deref(), cfg.use_https);
             portly_core::actions::open_in_browser(req.port, use_https).map_err(|e| e.to_string())
         }
         "terminal" => {
             let path = req.target_path.ok_or("Missing target_path")?;
-            portly_core::actions::open_directory_in_terminal(std::path::Path::new(&path))
-                .map_err(|e| e.to_string())
+            let cfg = portly_core::load_config();
+            portly_core::actions::open_directory_in_terminal(
+                std::path::Path::new(&path),
+                cfg.preferred_terminal.as_deref(),
+            )
+            .map_err(|e| e.to_string())
         }
         "file_manager" => {
             let path = req.target_path.ok_or("Missing target_path")?;

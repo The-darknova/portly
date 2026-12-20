@@ -221,38 +221,61 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
+fn spawn_windows_terminal(term: &str, path: &Path, path_str: &str) -> bool {
+    let escaped_ps = path_str.replace('\'', "''");
+    match term.to_ascii_lowercase().as_str() {
+        "wt" | "wt.exe" => Command::new("wt.exe")
+            .args(["-d", path_str])
+            .spawn()
+            .is_ok(),
+        "powershell" | "powershell.exe" => Command::new("powershell.exe")
+            .args([
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{escaped_ps}'"),
+            ])
+            .spawn()
+            .is_ok(),
+        "pwsh" | "pwsh.exe" => Command::new("pwsh.exe")
+            .args([
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{escaped_ps}'"),
+            ])
+            .spawn()
+            .is_ok(),
+        "cmd" | "cmd.exe" => Command::new("cmd.exe")
+            .args(["/K", &format!("cd /d \"{path_str}\"")])
+            .spawn()
+            .is_ok(),
+        _ => which::which(term).is_ok() && Command::new(term).current_dir(path).spawn().is_ok(),
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| CoreError::ActionFailed("Invalid path string".to_string()))?;
 
-    // Try Windows Terminal (wt.exe) first
-    if Command::new("wt.exe")
-        .args(["-d", path_str])
-        .spawn()
-        .is_ok()
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
     {
-        return Ok(());
+        if spawn_windows_terminal(pref, path, path_str) {
+            return Ok(());
+        }
     }
 
-    // Try PowerShell
-    if Command::new("powershell.exe")
-        .args([
-            "-NoExit",
-            "-Command",
-            &format!("Set-Location -LiteralPath '{path_str}'"),
-        ])
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
+    for fallback in ["wt.exe", "powershell.exe", "cmd.exe"] {
+        if spawn_windows_terminal(fallback, path, path_str) {
+            return Ok(());
+        }
     }
 
-    // Fallback to CMD
-    Command::new("cmd.exe")
-        .args(["/K", &format!("cd /d \"{path_str}\"")])
-        .spawn()
-        .map_err(|e| CoreError::ActionFailed(format!("Failed to spawn command prompt: {e}")))?;
-
-    Ok(())
+    Err(CoreError::ActionFailed(
+        "No supported terminal emulator found".to_string(),
+    ))
 }

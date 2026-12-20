@@ -498,30 +498,59 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
-    // Detect installed terminals on Linux: ghostty, alacritty, kitty, foot, gnome-terminal, xterm
-    let terminals = [
-        "ghostty",
-        "alacritty",
-        "kitty",
-        "foot",
-        "gnome-terminal",
-        "xterm",
-    ];
-    for term in terminals {
-        if which::which(term).is_ok() {
-            let res = match term {
-                "ghostty" | "alacritty" | "kitty" | "foot" => {
-                    Command::new(term).current_dir(path).spawn()
-                }
-                "gnome-terminal" => Command::new(term)
-                    .arg(format!("--working-directory={}", path.display()))
-                    .spawn(),
-                _ => Command::new(term).current_dir(path).spawn(),
-            };
-            if res.is_ok() {
-                return Ok(());
-            }
+const DEFAULT_LINUX_TERMINALS: &[&str] = &[
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+];
+
+pub(crate) fn build_linux_terminal_candidates(preferred_terminal: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        candidates.push(pref.to_string());
+    }
+    for term in DEFAULT_LINUX_TERMINALS {
+        if !candidates.iter().any(|c| c == term) {
+            candidates.push((*term).to_string());
+        }
+    }
+    candidates
+}
+
+fn spawn_linux_terminal(term: &str, path: &Path) -> std::io::Result<std::process::Child> {
+    let base = Path::new(term)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(term);
+    match base {
+        "gnome-terminal" | "xfce4-terminal" => Command::new(term)
+            .arg(format!("--working-directory={}", path.display()))
+            .spawn(),
+        "konsole" => Command::new(term).arg("--workdir").arg(path).spawn(),
+        "wezterm" => Command::new(term)
+            .args(["start", "--cwd"])
+            .arg(path)
+            .spawn(),
+        _ => Command::new(term).current_dir(path).spawn(),
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
+    for term in build_linux_terminal_candidates(preferred_terminal) {
+        if which::which(&term).is_ok() && spawn_linux_terminal(&term, path).is_ok() {
+            return Ok(());
         }
     }
     Err(CoreError::ActionFailed(
@@ -534,6 +563,28 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_build_linux_terminal_candidates_prioritizes_preferred_terminal() {
+        let custom = build_linux_terminal_candidates(Some("myterm"));
+        assert_eq!(custom[0], "myterm");
+        assert!(custom.contains(&"ghostty".to_string()));
+
+        // Deduplicates when preferred is already in the built-in list.
+        let builtin = build_linux_terminal_candidates(Some("kitty"));
+        assert_eq!(builtin[0], "kitty");
+        assert_eq!(builtin.iter().filter(|t| t.as_str() == "kitty").count(), 1);
+
+        // Ignores empty / "auto" values.
+        assert_eq!(
+            build_linux_terminal_candidates(Some("auto")),
+            build_linux_terminal_candidates(None)
+        );
+        assert_eq!(
+            build_linux_terminal_candidates(Some("   ")),
+            build_linux_terminal_candidates(None)
+        );
+    }
 
     #[test]
     fn test_parse_proc_stat_state_handles_spaces_parens_and_zombie() {

@@ -382,13 +382,14 @@ export const App: React.FC = () => {
   };
 
   const handleOpenBrowser = async (port: number) => {
+    const protocol = config.use_https ? "https" : "http";
     if (isTauri) {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("execute_action", {
-        req: { port, action: "browser" },
+        req: { port, protocol, action: "browser" },
       });
     } else {
-      window.open(`http://localhost:${port}`, "_blank");
+      window.open(`${protocol}://localhost:${port}`, "_blank");
     }
   };
 
