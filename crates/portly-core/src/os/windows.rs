@@ -156,6 +156,13 @@ pub fn resolve_process_info_impl(pid: u32) -> Result<ProcessInfo, CoreError> {
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    if pid == 0 || pid == std::process::id() {
+        return Err(CoreError::TerminationFailed {
+            pid,
+            reason: "refusing to signal protected or current PID".to_string(),
+        });
+    }
+
     let mut cmd = Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string()]);
     if force {
@@ -165,6 +172,8 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
     let status = cmd.status()?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(128) {
+        Err(CoreError::ProcessNotFound(pid))
     } else {
         Err(CoreError::PermissionDenied(pid))
     }

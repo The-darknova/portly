@@ -191,6 +191,21 @@ pub async fn uninstall_cli_link() -> Result<CliLinkStatus, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_kill_process_blocking_rejects_empty_or_zero_pids() {
+        let err = kill_process_blocking(KillRequest {
+            pid: 0,
+            pids: vec![0],
+            force: false,
+            escalate: false,
+        })
+        .expect_err("zero/empty PIDs must be rejected");
+        assert!(
+            err.contains("No valid PID specified"),
+            "expected invalid PID error, got: {err}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_kill_process_blocking_errors_when_all_missing_and_succeeds_when_live_plus_exited() {
