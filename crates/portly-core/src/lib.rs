@@ -13,7 +13,7 @@ pub use cli_link::{
 };
 pub use config::{
     get_config_path, load_config, load_config_at, save_config, save_config_at, set_theme,
-    update_config, update_config_at, PortlyConfig, Theme,
+    try_load_config, try_load_config_at, update_config, update_config_at, PortlyConfig, Theme,
 };
 pub use container::{stop_container, ContainerInfo, ContainerRegistry, ContainerRuntime};
 pub use error::CoreError;

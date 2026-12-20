@@ -1027,7 +1027,17 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
 
     match action.unwrap_or(ConfigAction::Show) {
         ConfigAction::Show => {
-            let config = portly_core::load_config();
+            let config = match portly_core::try_load_config() {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{}: {}", "Failed to load config".red().bold(), e);
+                    eprintln!(
+                        "{}: Fix or remove the invalid config file before modifying settings.",
+                        "Hint".yellow().bold()
+                    );
+                    std::process::exit(1);
+                }
+            };
             if json {
                 println!(
                     "{}",

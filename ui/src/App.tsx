@@ -232,24 +232,30 @@ export const App: React.FC = () => {
     try {
       if (isTauri) {
         const { invoke } = await import("@tauri-apps/api/core");
-        const [data, conflictData, cfg] = await Promise.all([
+        const [data, conflictData] = await Promise.all([
           invoke<ListeningSocket[]>("scan_ports"),
           invoke<PortConflict[]>("detect_conflicts"),
-          invoke<PortlyConfig>("get_config"),
         ]);
         setSockets(data);
         setConflicts(conflictData);
-        // Ignore stale get_config responses issued before a newer user config mutation
-        // or while a config save is still in flight.
-        if (
-          fetchGeneration === configGenerationRef.current &&
-          pendingConfigMutationsRef.current === 0
-        ) {
-          const normalizedCfg: PortlyConfig = {
-            ...cfg,
-            theme: normalizeTheme(cfg.theme),
-          };
-          setConfig((prev) => (areConfigsEqual(prev, normalizedCfg) ? prev : normalizedCfg));
+
+        try {
+          const cfg = await invoke<PortlyConfig>("get_config");
+          // Ignore stale get_config responses issued before a newer user config mutation
+          // or while a config save is still in flight.
+          if (
+            fetchGeneration === configGenerationRef.current &&
+            pendingConfigMutationsRef.current === 0
+          ) {
+            const normalizedCfg: PortlyConfig = {
+              ...cfg,
+              theme: normalizeTheme(cfg.theme),
+            };
+            setConfig((prev) => (areConfigsEqual(prev, normalizedCfg) ? prev : normalizedCfg));
+          }
+        } catch (cfgErr: unknown) {
+          const msg = cfgErr instanceof Error ? cfgErr.message : String(cfgErr);
+          setErrorMessage(msg);
         }
       } else {
         setSockets(PREVIEW_SOCKETS);
