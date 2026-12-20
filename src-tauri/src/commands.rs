@@ -161,6 +161,22 @@ pub async fn uninstall_cli_link() -> Result<CliLinkStatus, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_kill_process_blocking_rejects_protected_and_current_pid_without_escalating() {
+        for protected_pid in [0, 1, std::process::id()] {
+            let err = kill_process_blocking(KillRequest {
+                pid: protected_pid,
+                force: false,
+                escalate: true,
+            })
+            .expect_err("protected or current PID must fail without escalating");
+            assert!(
+                err.contains("refusing to signal protected or current PID"),
+                "expected protected PID error for {protected_pid}, got: {err}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_kill_process_blocking_does_not_escalate_on_not_found_or_still_running() {

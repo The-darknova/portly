@@ -55,6 +55,34 @@ pub fn terminate_with_elevation_with_timeout(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_terminate_process_rejects_protected_and_current_pid() {
+        let current_pid = std::process::id();
+        assert!(crate::os::is_process_running_impl(current_pid));
+        assert!(!crate::os::is_process_running_impl(0));
+
+        for protected_pid in [0, 1, current_pid] {
+            let err =
+                terminate_process_with_timeout(protected_pid, false, Duration::from_millis(50))
+                    .expect_err("protected or current PID must be rejected");
+            assert!(
+                matches!(err, CoreError::TerminationFailed { pid, .. } if pid == protected_pid),
+                "expected TerminationFailed for PID {protected_pid}, got: {err:?}"
+            );
+
+            let elev_err = terminate_with_elevation_with_timeout(
+                protected_pid,
+                true,
+                Duration::from_millis(50),
+            )
+            .expect_err("elevated termination must also reject protected or current PID");
+            assert!(
+                matches!(elev_err, CoreError::TerminationFailed { pid, .. } if pid == protected_pid),
+                "expected TerminationFailed for elevated PID {protected_pid}, got: {elev_err:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     fn spawn_sigterm_ignoring_child() -> std::process::Child {
         use std::io::{BufRead, BufReader};
