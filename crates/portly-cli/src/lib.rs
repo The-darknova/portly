@@ -175,9 +175,47 @@ pub fn execute_cli_command(cli: Cli) {
     }
 }
 
+const GUI_SPAWN_GUARD_ENV: &str = "PORTLY_GUI_SPAWNED";
+
+/// Returns true when two paths refer to the same underlying executable file,
+/// resolving symlinks (including chained symlinks) and comparing filesystem
+/// device/inode identity on Unix (which also catches hardlinks).
+pub(crate) fn is_same_executable(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canon_a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let canon_b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+
+    if cfg!(target_os = "windows") {
+        if canon_a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&canon_b.to_string_lossy())
+        {
+            return true;
+        }
+    } else if canon_a == canon_b {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(&canon_a), std::fs::metadata(&canon_b))
+        {
+            if meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// When the bundled `bin/portly.exe` CLI shim is invoked as `portly` with no arguments,
 /// launch the sibling desktop GUI executable if present. Standalone `portly-cli` skips this.
 pub fn maybe_launch_bundled_gui() -> bool {
+    if std::env::var_os(GUI_SPAWN_GUARD_ENV).is_some() {
+        return false;
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {
         return false;
@@ -210,19 +248,47 @@ fn find_sibling_gui_executable(current_exe: &std::path::Path) -> Option<std::pat
         "portly"
     };
 
-    // Bundled layout on Windows: <INSTDIR>\bin\portly.exe -> <INSTDIR>\portly.exe
-    if let Some(install_root) = current_exe.parent().and_then(|p| p.parent()) {
-        let candidate = install_root.join(bin_name);
-        if candidate.exists() && candidate != current_exe {
+    let resolved_exe =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let mut dirs_to_check = Vec::new();
+    if let Some(parent) = resolved_exe.parent() {
+        dirs_to_check.push(parent.to_path_buf());
+        // Bundled layout on Windows: <INSTDIR>\bin\portly.exe -> <INSTDIR>\portly.exe
+        if let Some(install_root) = parent.parent() {
+            dirs_to_check.push(install_root.to_path_buf());
+        }
+    }
+
+    for dir in dirs_to_check {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() && !is_same_executable(&candidate, &resolved_exe) {
             return Some(candidate);
         }
     }
     None
 }
 
+pub(crate) fn find_path_gui_executable_in_candidates<I>(
+    current_exe: &std::path::Path,
+    candidates: I,
+) -> Option<std::path::PathBuf>
+where
+    I: IntoIterator<Item = std::path::PathBuf>,
+{
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file() && !is_same_executable(candidate, current_exe))
+}
+
+fn find_path_gui_executable(current_exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = which::which_all("portly").ok()?;
+    find_path_gui_executable_in_candidates(current_exe, candidates)
+}
+
 fn spawn_detached_gui(gui_exe: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(gui_exe);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.env(GUI_SPAWN_GUARD_ENV, "1")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     cmd.spawn()?;
@@ -230,8 +296,18 @@ fn spawn_detached_gui(gui_exe: &std::path::Path) -> std::io::Result<()> {
 }
 
 pub fn handle_gui() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(gui_exe) = find_sibling_gui_executable(&exe) {
+    if std::env::var_os(GUI_SPAWN_GUARD_ENV).is_some() {
+        eprintln!(
+            "{}: Portly Desktop GUI binary was not found alongside this CLI (recursive launch prevented).",
+            "Notice".yellow().bold()
+        );
+        std::process::exit(1);
+    }
+
+    let current_exe = std::env::current_exe().ok();
+
+    if let Some(ref exe) = current_exe {
+        if let Some(gui_exe) = find_sibling_gui_executable(exe) {
             match spawn_detached_gui(&gui_exe) {
                 Ok(()) => {
                     println!("Launching Portly Desktop GUI...");
@@ -253,27 +329,29 @@ pub fn handle_gui() {
     {
         if std::process::Command::new("open")
             .args(["-a", "Portly"])
-            .spawn()
-            .is_ok()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
         {
             println!("Launching Portly Desktop GUI...");
             return;
         }
     }
 
-    if let Ok(path_gui) = which::which("portly") {
-        let current = std::env::current_exe().ok();
-        if current.as_ref() != Some(&path_gui)
-            && std::process::Command::new(&path_gui)
+    if let Some(ref exe) = current_exe {
+        if let Some(path_gui) = find_path_gui_executable(exe) {
+            if std::process::Command::new(&path_gui)
                 .arg("gui")
+                .env(GUI_SPAWN_GUARD_ENV, "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .is_ok()
-        {
-            println!("Launching Portly Desktop GUI...");
-            return;
+            {
+                println!("Launching Portly Desktop GUI...");
+                return;
+            }
         }
     }
 
@@ -857,5 +935,62 @@ mod tests {
         assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
         assert_eq!(json["cpu_usage"], 2.5);
         assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gui_executable_identity_rejects_symlinks_chained_symlinks_and_hardlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "portly_gui_identity_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let current = std::env::current_exe().unwrap();
+        let direct_link = dir.join("portly");
+        symlink(&current, &direct_link).unwrap();
+
+        let chained_link = dir.join("portly_chained");
+        symlink(&direct_link, &chained_link).unwrap();
+
+        let distinct_bin = dir.join("portly_distinct");
+        std::fs::write(&distinct_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Hardlink to a file in the same temp dir (guaranteed same filesystem).
+        let hardlink_target = dir.join("cli_copy");
+        std::fs::write(&hardlink_target, "#!/bin/sh\nexit 0\n").unwrap();
+        let hardlink = dir.join("portly_hardlink");
+        std::fs::hard_link(&hardlink_target, &hardlink).unwrap();
+
+        assert!(is_same_executable(&current, &direct_link));
+        assert!(is_same_executable(&current, &chained_link));
+        assert!(is_same_executable(&hardlink_target, &hardlink));
+        assert!(!is_same_executable(&current, &distinct_bin));
+
+        // PATH candidate resolution skips symlinks to self and picks distinct binary later on PATH.
+        assert_eq!(
+            find_path_gui_executable_in_candidates(
+                &current,
+                vec![direct_link.clone(), chained_link.clone()]
+            ),
+            None
+        );
+        assert_eq!(
+            find_path_gui_executable_in_candidates(
+                &current,
+                vec![direct_link, chained_link, distinct_bin.clone()]
+            ),
+            Some(distinct_bin)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
