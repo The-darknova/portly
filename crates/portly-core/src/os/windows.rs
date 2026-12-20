@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::process::{build_sysinfo_process_tree, with_refreshed_system, ProcessInfo};
-use crate::socket::{ListeningSocket, Protocol};
+use crate::socket::{dedup_and_sort_sockets, normalize_associated_pids, ListeningSocket, Protocol};
 use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
 use std::path::Path;
 use std::process::Command;
@@ -40,7 +40,8 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 ),
             };
 
-            let pid = s.associated_pids.first().copied();
+            let pids = normalize_associated_pids(&s.associated_pids);
+            let pid = pids.first().copied();
             let mut proc_name = None;
             let mut proc_path = None;
             let mut cwd = None;
@@ -83,6 +84,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 local_address: local_addr,
                 local_port,
                 pid,
+                pids,
                 process_name: proc_name,
                 process_path: proc_path,
                 cwd,
@@ -96,6 +98,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
             });
         }
 
+        dedup_and_sort_sockets(&mut result);
         Ok(result)
     })
 }

@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::process::{build_sysinfo_process_tree, with_refreshed_system, ProcessInfo};
-use crate::socket::{ListeningSocket, Protocol};
+use crate::socket::{dedup_and_sort_sockets, normalize_associated_pids, ListeningSocket, Protocol};
 use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
 use std::path::Path;
 use std::process::Command;
@@ -40,7 +40,8 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 ),
             };
 
-            let pid = s.associated_pids.first().copied();
+            let pids = normalize_associated_pids(&s.associated_pids);
+            let pid = pids.first().copied();
             let mut proc_name = None;
             let mut proc_path = None;
             let mut cwd = None;
@@ -93,6 +94,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
                 local_address: local_addr,
                 local_port,
                 pid,
+                pids,
                 process_name: proc_name,
                 process_path: proc_path,
                 cwd,
@@ -106,6 +108,7 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
             });
         }
 
+        dedup_and_sort_sockets(&mut result);
         Ok(result)
     })
 }
@@ -188,15 +191,35 @@ fn resolve_macos_cwd_via_lsof(pid: u32) -> Result<String, CoreError> {
 }
 
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
-    let sig = if force { "-9" } else { "-15" };
-    let status = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .status()?;
+    if pid <= 1 || pid == std::process::id() {
+        return Err(CoreError::TerminationFailed {
+            pid,
+            reason: "refusing to signal protected or current PID".to_string(),
+        });
+    }
+    let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::TerminationFailed {
+        pid,
+        reason: format!(
+            "PID exceeds maximum signed 32-bit process ID ({})",
+            i32::MAX
+        ),
+    })?;
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(CoreError::PermissionDenied(pid))
+    // SAFETY: target_pid is validated >= 2, <= i32::MAX, and not the current process.
+    let ret = unsafe { libc::kill(target_pid, sig) };
+    if ret == 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(CoreError::ProcessNotFound(pid)),
+        Some(libc::EPERM) => Err(CoreError::PermissionDenied(pid)),
+        _ => Err(CoreError::TerminationFailed {
+            pid,
+            reason: err.to_string(),
+        }),
     }
 }
 

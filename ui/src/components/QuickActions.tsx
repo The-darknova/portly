@@ -8,7 +8,7 @@ interface QuickActionsProps {
   onOpenTerminal: (path: string) => void;
   onOpenFolder: (path: string) => void;
   onOpenEditor: (path: string) => void;
-  onKill: (pid: number, force: boolean, escalate: boolean) => Promise<void>;
+  onKill: (pid: number, force: boolean, escalate: boolean, pids?: number[]) => Promise<void>;
 }
 
 export const QuickActions: React.FC<QuickActionsProps> = ({
@@ -26,7 +26,9 @@ export const QuickActions: React.FC<QuickActionsProps> = ({
     if (!socket.pid) return;
     setIsKilling(true);
     try {
-      await onKill(socket.pid, force, escalate);
+      const targetPids =
+        socket.pids && socket.pids.length > 0 ? socket.pids : [socket.pid];
+      await onKill(socket.pid, force, escalate, targetPids);
     } finally {
       setIsKilling(false);
       setConfirmKill(false);

@@ -5,6 +5,8 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 pub struct KillRequest {
     pub pid: u32,
+    #[serde(default)]
+    pub pids: Vec<u32>,
     pub force: bool,
     pub escalate: bool,
 }
@@ -39,20 +41,44 @@ pub async fn detect_conflicts() -> Result<Vec<PortConflict>, String> {
     .map_err(|e| e.to_string())?
 }
 
+pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
+    let mut raw_pids = req.pids;
+    if req.pid != 0 {
+        raw_pids.push(req.pid);
+    }
+    let target_pids = portly_core::normalize_associated_pids(&raw_pids);
+    if target_pids.is_empty() {
+        return Err("No valid PID specified to terminate".to_string());
+    }
+
+    let mut errors = Vec::new();
+    for pid in target_pids {
+        let res = match portly_core::killer::terminate_process(pid, req.force) {
+            Ok(()) => Ok(()),
+            // Sibling workers on a shared socket may exit as soon as the master exits.
+            Err(portly_core::CoreError::ProcessNotFound(_)) => Ok(()),
+            Err(portly_core::CoreError::PermissionDenied(_)) if req.escalate => {
+                portly_core::killer::terminate_with_elevation(pid, req.force)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(err) = res {
+            errors.push(format!("PID {pid}: {err}"));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 #[tauri::command]
 pub async fn kill_process(req: KillRequest) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        if req.escalate {
-            portly_core::killer::terminate_with_elevation(req.pid, req.force)
-                .map_err(|e| e.to_string())
-        } else {
-            portly_core::killer::terminate_process(req.pid, req.force)
-                .or_else(|_| portly_core::killer::terminate_with_elevation(req.pid, req.force))
-                .map_err(|e| e.to_string())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || kill_process_blocking(req))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

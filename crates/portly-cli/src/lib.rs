@@ -394,7 +394,7 @@ pub fn handle_find(json: bool, target: &str) {
                     .as_deref()
                     .map(|n| n.to_lowercase().contains(&target.to_lowercase()))
                     .unwrap_or(false)
-                || s.pid.map(|p| p.to_string() == target).unwrap_or(false)
+                || s.all_pids().into_iter().any(|p| p.to_string() == target)
         })
         .collect();
 
@@ -455,6 +455,37 @@ pub fn handle_conflicts(json: bool) {
     }
 }
 
+fn collect_port_target_pids(sockets: &[ListeningSocket], port: u16) -> Vec<u32> {
+    let raw: Vec<u32> = sockets
+        .iter()
+        .filter(|s| s.local_port == port)
+        .flat_map(|s| s.all_pids())
+        .collect();
+    portly_core::normalize_associated_pids(&raw)
+}
+
+fn wait_until_port_is_free(port: u16, timeout: Duration) -> Vec<u32> {
+    let start = std::time::Instant::now();
+    loop {
+        let Ok(sockets) = portly_core::os::scan_listening_sockets_impl() else {
+            return Vec::new();
+        };
+        let remaining_sockets: Vec<&ListeningSocket> =
+            sockets.iter().filter(|s| s.local_port == port).collect();
+        if remaining_sockets.is_empty() {
+            return Vec::new();
+        }
+        if start.elapsed() >= timeout {
+            let raw: Vec<u32> = remaining_sockets
+                .into_iter()
+                .flat_map(|s| s.all_pids())
+                .collect();
+            return portly_core::normalize_associated_pids(&raw);
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     let sockets = match portly_core::os::scan_listening_sockets_impl() {
         Ok(s) => s,
@@ -464,48 +495,111 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         }
     };
 
-    let target_sock = sockets.into_iter().find(|s| s.local_port == port);
+    let matching: Vec<&ListeningSocket> = sockets.iter().filter(|s| s.local_port == port).collect();
 
-    let Some(sock) = target_sock else {
+    if matching.is_empty() {
         eprintln!(
             "{}: No process found listening on port {}",
             "Error".red().bold(),
             port
         );
         std::process::exit(1);
-    };
+    }
 
-    let Some(pid) = sock.pid else {
+    let target_pids = collect_port_target_pids(&sockets, port);
+
+    if target_pids.is_empty() {
         eprintln!(
             "{}: Found port {} but could not determine PID (elevated process?)",
             "Error".red().bold(),
             port
         );
         std::process::exit(1);
-    };
+    }
 
-    println!(
-        "Terminating process {} (PID: {}) on port {}...",
-        sock.process_name.as_deref().unwrap_or("unknown").bold(),
-        pid.to_string().cyan(),
-        port.to_string().green()
-    );
-
-    let res = if escalate {
-        portly_core::killer::terminate_with_elevation(pid, force)
+    if target_pids.len() == 1 {
+        let pid = target_pids[0];
+        let proc_name = matching[0].process_name.as_deref().unwrap_or("unknown");
+        println!(
+            "Terminating process {} (PID: {}) on port {}...",
+            proc_name.bold(),
+            pid.to_string().cyan(),
+            port.to_string().green()
+        );
     } else {
-        portly_core::killer::terminate_process(pid, force).or_else(|_| {
-            println!("Unprivileged termination failed. Retrying with elevation...");
-            portly_core::killer::terminate_with_elevation(pid, force)
-        })
-    };
+        let pid_list = target_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "Terminating {} processes holding port {} (PIDs: {})...",
+            target_pids.len().to_string().bold(),
+            port.to_string().green(),
+            pid_list.cyan()
+        );
+    }
 
-    match res {
-        Ok(_) => println!("{}", "Process terminated successfully.".green().bold()),
-        Err(e) => {
-            eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
-            std::process::exit(1);
+    let mut errors: Vec<(u32, portly_core::CoreError)> = Vec::new();
+    for pid in &target_pids {
+        let res = match portly_core::killer::terminate_process(*pid, force) {
+            Ok(()) => Ok(()),
+            // A worker process may have already exited when its master was signaled first.
+            Err(portly_core::CoreError::ProcessNotFound(_)) => Ok(()),
+            Err(portly_core::CoreError::PermissionDenied(_)) if escalate => {
+                println!(
+                    "Unprivileged termination denied for PID {pid}. Retrying with elevation..."
+                );
+                portly_core::killer::terminate_with_elevation(*pid, force)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(err) = res {
+            errors.push((*pid, err));
         }
+    }
+
+    if !errors.is_empty() {
+        for (pid, err) in &errors {
+            eprintln!(
+                "{} (PID {}): {}",
+                "Failed to terminate process".red().bold(),
+                pid,
+                err
+            );
+        }
+        std::process::exit(1);
+    }
+
+    let remaining = wait_until_port_is_free(port, Duration::from_secs(2));
+    if !remaining.is_empty() {
+        let rem_str = remaining
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "{}: Port {} is still listening (remaining PIDs: {}). Retry with --force (-f) if processes ignore SIGTERM.",
+            "Failed to free port".red().bold(),
+            port,
+            rem_str
+        );
+        std::process::exit(1);
+    }
+
+    if target_pids.len() == 1 {
+        println!("{}", "Process terminated successfully.".green().bold());
+    } else {
+        println!(
+            "{}",
+            format!(
+                "All {} processes terminated; port {} is now free.",
+                target_pids.len(),
+                port
+            )
+            .green()
+            .bold()
+        );
     }
 }
 
@@ -637,6 +731,27 @@ pub fn format_process_with_metrics(socket: &ListeningSocket) -> String {
     }
 }
 
+pub fn format_pids_column(socket: &ListeningSocket) -> String {
+    let pids = socket.all_pids();
+    match pids.len() {
+        0 => "-".to_string(),
+        1 => pids[0].to_string(),
+        2..=4 => pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        n => {
+            let head = pids[..3]
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head} (+{})", n - 3)
+        }
+    }
+}
+
 pub fn render_table(sockets: &[ListeningSocket]) {
     let mut table = Table::new();
     table
@@ -656,10 +771,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
         let proto = format!("{:?}", s.protocol).to_uppercase();
         let port = s.local_port.to_string();
         let process_display = format_process_with_metrics(s);
-        let pid = s
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let pid = format_pids_column(s);
         let user = s.user.as_deref().unwrap_or("-");
         let cwd = s.cwd.as_deref().unwrap_or("-");
         let addr = &s.local_address;
@@ -829,6 +941,7 @@ mod tests {
             local_address: "127.0.0.1".to_string(),
             local_port: 5173,
             pid: Some(4321),
+            pids: vec![4321],
             process_name: Some("vite".to_string()),
             process_path: Some("/usr/bin/vite".to_string()),
             cwd: Some("/tmp/app".to_string()),
@@ -857,5 +970,41 @@ mod tests {
         assert_eq!(json["memory_bytes"], 50 * 1024 * 1024);
         assert_eq!(json["cpu_usage"], 2.5);
         assert_eq!(json["process_tree"].as_array().unwrap().len(), 2);
+        assert_eq!(json["pids"], serde_json::json!([4321]));
+    }
+
+    #[test]
+    fn test_format_pids_column_and_collect_port_target_pids() {
+        let mut sock = ListeningSocket {
+            protocol: portly_core::Protocol::Tcp,
+            local_address: "127.0.0.1".to_string(),
+            local_port: 18090,
+            pid: Some(9958),
+            pids: vec![9958, 9959, 9960, 9961],
+            process_name: Some("python3".to_string()),
+            process_path: None,
+            cwd: None,
+            user: None,
+            state: "LISTEN".to_string(),
+            is_elevated: false,
+            parent_pid: None,
+            process_tree: Vec::new(),
+            memory_bytes: None,
+            cpu_usage: None,
+        };
+        assert_eq!(format_pids_column(&sock), "9958, 9959, 9960, 9961");
+
+        sock.pids.push(9962);
+        assert_eq!(format_pids_column(&sock), "9958, 9959, 9960 (+2)");
+
+        let sock2 = ListeningSocket {
+            pid: Some(9963),
+            pids: vec![9963],
+            ..sock.clone()
+        };
+        assert_eq!(
+            collect_port_target_pids(&[sock, sock2], 18090),
+            vec![9958, 9959, 9960, 9961, 9962, 9963]
+        );
     }
 }

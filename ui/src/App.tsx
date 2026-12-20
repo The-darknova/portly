@@ -420,12 +420,17 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleKill = async (pid: number, force: boolean, escalate: boolean) => {
+  const handleKill = async (
+    pid: number,
+    force: boolean,
+    escalate: boolean,
+    pids?: number[]
+  ) => {
     try {
       if (isTauri) {
         const { invoke } = await import("@tauri-apps/api/core");
         await invoke("kill_process", {
-          req: { pid, force, escalate },
+          req: { pid, pids: pids && pids.length > 0 ? pids : [pid], force, escalate },
         });
       }
       // Re-scan after short delay
@@ -498,7 +503,9 @@ export const App: React.FC = () => {
       const q = query.toLowerCase();
       const portMatch = s.local_port.toString().includes(q);
       const nameMatch = s.process_name?.toLowerCase().includes(q) ?? false;
-      const pidMatch = s.pid?.toString().includes(q) ?? false;
+      const pidMatch =
+        (s.pid?.toString().includes(q) ?? false) ||
+        (s.pids?.some((p) => p.toString().includes(q)) ?? false);
       const cwdMatch = s.cwd?.toLowerCase().includes(q) ?? false;
       return portMatch || nameMatch || pidMatch || cwdMatch;
     });
