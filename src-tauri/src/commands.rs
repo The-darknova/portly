@@ -51,27 +51,40 @@ pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
         return Err("No valid PID specified to terminate".to_string());
     }
 
+    let mut signaled_any = false;
+    let mut not_found_pids = Vec::new();
     let mut errors = Vec::new();
     for pid in target_pids {
-        let res = match portly_core::killer::terminate_process(pid, req.force) {
-            Ok(()) => Ok(()),
-            // Sibling workers on a shared socket may exit as soon as the master exits.
-            Err(portly_core::CoreError::ProcessNotFound(_)) => Ok(()),
-            Err(portly_core::CoreError::PermissionDenied(_)) if req.escalate => {
-                portly_core::killer::terminate_with_elevation(pid, req.force)
+        match portly_core::killer::terminate_process(pid, req.force) {
+            Ok(()) => {
+                signaled_any = true;
             }
-            Err(e) => Err(e),
-        };
-        if let Err(err) = res {
-            errors.push(format!("PID {pid}: {err}"));
+            // Sibling workers on a shared socket may exit as soon as the master exits.
+            Err(portly_core::CoreError::ProcessNotFound(p)) => {
+                not_found_pids.push(p);
+            }
+            Err(portly_core::CoreError::PermissionDenied(_)) if req.escalate => {
+                match portly_core::killer::terminate_with_elevation(pid, req.force) {
+                    Ok(()) => signaled_any = true,
+                    Err(err) => errors.push(format!("PID {pid}: {err}")),
+                }
+            }
+            Err(err) => errors.push(format!("PID {pid}: {err}")),
         }
     }
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
+
+    if !signaled_any {
+        if let Some(&first_missing) = not_found_pids.first() {
+            return Err(portly_core::CoreError::ProcessNotFound(first_missing).to_string());
+        }
+        return Err("No matching process was terminated".to_string());
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -172,4 +185,52 @@ pub async fn uninstall_cli_link() -> Result<CliLinkStatus, String> {
     tokio::task::spawn_blocking(|| portly_core::uninstall_cli_link().map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_kill_process_blocking_errors_when_all_missing_and_succeeds_when_live_plus_exited() {
+        use std::process::Command;
+
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("spawn short-lived process");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        // Single already-exited PID must return Err (ProcessNotFound), not Ok(()).
+        let single_err = kill_process_blocking(KillRequest {
+            pid: exited_pid,
+            pids: vec![exited_pid],
+            force: false,
+            escalate: false,
+        })
+        .expect_err("single exited PID must fail with ProcessNotFound");
+        assert!(
+            single_err.contains("Process not found"),
+            "expected Process not found error, got: {single_err}"
+        );
+
+        // Multi-PID request with one live child + one already-exited sibling must succeed.
+        let mut live_child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child");
+        let live_pid = live_child.id();
+
+        kill_process_blocking(KillRequest {
+            pid: live_pid,
+            pids: vec![live_pid, exited_pid],
+            force: false,
+            escalate: false,
+        })
+        .expect("multi-PID kill with live child + already-exited sibling should succeed");
+
+        let status = live_child.wait().expect("reap terminated child");
+        assert!(!status.success());
+    }
 }

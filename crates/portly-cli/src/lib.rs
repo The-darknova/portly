@@ -464,23 +464,24 @@ fn collect_port_target_pids(sockets: &[ListeningSocket], port: u16) -> Vec<u32> 
     portly_core::normalize_associated_pids(&raw)
 }
 
-fn wait_until_port_is_free(port: u16, timeout: Duration) -> Vec<u32> {
+fn wait_until_port_is_free(port: u16, timeout: Duration) -> Option<Vec<u32>> {
     let start = std::time::Instant::now();
     loop {
-        let Ok(sockets) = portly_core::os::scan_listening_sockets_impl() else {
-            return Vec::new();
-        };
-        let remaining_sockets: Vec<&ListeningSocket> =
-            sockets.iter().filter(|s| s.local_port == port).collect();
-        if remaining_sockets.is_empty() {
-            return Vec::new();
-        }
-        if start.elapsed() >= timeout {
-            let raw: Vec<u32> = remaining_sockets
-                .into_iter()
-                .flat_map(|s| s.all_pids())
-                .collect();
-            return portly_core::normalize_associated_pids(&raw);
+        if let Ok(sockets) = portly_core::os::scan_listening_sockets_impl() {
+            let remaining_sockets: Vec<&ListeningSocket> =
+                sockets.iter().filter(|s| s.local_port == port).collect();
+            if remaining_sockets.is_empty() {
+                return None;
+            }
+            if start.elapsed() >= timeout {
+                let raw: Vec<u32> = remaining_sockets
+                    .into_iter()
+                    .flat_map(|s| s.all_pids())
+                    .collect();
+                return Some(portly_core::normalize_associated_pids(&raw));
+            }
+        } else if start.elapsed() >= timeout {
+            return None;
         }
         sleep(Duration::from_millis(50));
     }
@@ -571,13 +572,16 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         std::process::exit(1);
     }
 
-    let remaining = wait_until_port_is_free(port, Duration::from_secs(2));
-    if !remaining.is_empty() {
-        let rem_str = remaining
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
+    if let Some(remaining) = wait_until_port_is_free(port, Duration::from_secs(2)) {
+        let rem_str = if remaining.is_empty() {
+            "unknown/elevated".to_string()
+        } else {
+            remaining
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         eprintln!(
             "{}: Port {} is still listening (remaining PIDs: {}). Retry with --force (-f) if processes ignore SIGTERM.",
             "Failed to free port".red().bold(),
