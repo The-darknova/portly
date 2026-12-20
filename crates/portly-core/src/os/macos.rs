@@ -216,27 +216,62 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
+fn map_macos_terminal_app(term: &str) -> &str {
+    match term.to_ascii_lowercase().as_str() {
+        "iterm" | "iterm2" => "iTerm",
+        "ghostty" => "Ghostty",
+        "alacritty" => "Alacritty",
+        "kitty" => "kitty",
+        "wezterm" => "WezTerm",
+        "terminal" => "Terminal",
+        _ => term,
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| CoreError::ActionFailed("Invalid path string".to_string()))?;
 
+    let mut tried: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        let mapped = map_macos_terminal_app(pref);
+        if Command::new("open")
+            .args(["-a", mapped, path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if which::which(pref).is_ok() && Command::new(pref).current_dir(path).spawn().is_ok() {
+            return Ok(());
+        }
+        tried.push(mapped.to_string());
+    }
+
     // Try iTerm2 first if installed, otherwise default macOS Terminal
-    let apps = ["iTerm", "Ghostty", "Alacritty", "Terminal"];
-    for app in apps {
+    for app in ["iTerm", "Ghostty", "Alacritty", "Terminal"] {
+        if tried.iter().any(|t| t.eq_ignore_ascii_case(app)) {
+            continue;
+        }
         if Command::new("open")
             .args(["-a", app, path_str])
-            .spawn()
-            .is_ok()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
         {
             return Ok(());
         }
     }
 
-    Command::new("open")
-        .args(["-a", "Terminal", path_str])
-        .spawn()
-        .map_err(|e| CoreError::ActionFailed(format!("Failed to open Terminal: {e}")))?;
-
-    Ok(())
+    Err(CoreError::ActionFailed(
+        "No supported terminal emulator found".to_string(),
+    ))
 }

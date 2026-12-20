@@ -60,8 +60,12 @@ pub enum Commands {
         port: Option<u16>,
 
         /// Use HTTPS instead of HTTP
-        #[arg(long)]
+        #[arg(long, conflicts_with = "http")]
         https: bool,
+
+        /// Use HTTP even when use_https is enabled in config
+        #[arg(long, conflicts_with = "https")]
+        http: bool,
     },
     /// Display or open working directory of process listening on port
     Cwd {
@@ -142,8 +146,8 @@ pub fn execute_cli_command(cli: Cli) {
         } => {
             handle_kill(port, force, escalate);
         }
-        Commands::Open { port, https } => {
-            handle_open(port, https);
+        Commands::Open { port, https, http } => {
+            handle_open(port, https, http);
         }
         Commands::Cwd {
             port,
@@ -509,7 +513,7 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     }
 }
 
-pub fn handle_open(port: Option<u16>, https: bool) {
+pub fn handle_open(port: Option<u16>, https: bool, http: bool) {
     let target_port = match port {
         Some(p) => p,
         None => {
@@ -561,11 +565,19 @@ pub fn handle_open(port: Option<u16>, https: bool) {
         }
     }
 
-    println!(
-        "Opening port {} in default browser...",
-        target_port.to_string().green().bold()
-    );
-    if let Err(e) = portly_core::actions::open_in_browser(target_port, https) {
+    let protocol_override = if https {
+        Some("https")
+    } else if http {
+        Some("http")
+    } else {
+        None
+    };
+    let cfg = portly_core::load_config();
+    let use_https = portly_core::actions::resolve_use_https(protocol_override, cfg.use_https);
+    let url = portly_core::actions::build_browser_url(target_port, use_https);
+
+    println!("Opening {} in default browser...", url.green().bold());
+    if let Err(e) = portly_core::actions::open_in_browser(target_port, use_https) {
         eprintln!("{}: {}", "Failed to open browser".red().bold(), e);
         std::process::exit(1);
     }
@@ -602,22 +614,37 @@ pub fn handle_cwd(port: u16, terminal: bool, editor: bool, reveal: bool) {
 
     println!("Working directory: {}", cwd.cyan().bold());
 
+    let cfg = portly_core::load_config();
+    let mut had_error = false;
+
     if terminal {
-        if let Err(e) = portly_core::actions::open_directory_in_terminal(&cwd) {
+        if let Err(e) = portly_core::actions::open_directory_in_terminal(
+            &cwd,
+            cfg.preferred_terminal.as_deref(),
+        ) {
             eprintln!("{}: {}", "Failed to open terminal".red().bold(), e);
+            had_error = true;
         }
     }
 
     if editor {
-        if let Err(e) = portly_core::actions::open_directory_in_editor(&cwd, None) {
+        if let Err(e) =
+            portly_core::actions::open_directory_in_editor(&cwd, cfg.preferred_editor.as_deref())
+        {
             eprintln!("{}: {}", "Failed to open code editor".red().bold(), e);
+            had_error = true;
         }
     }
 
     if reveal {
         if let Err(e) = portly_core::actions::open_directory_in_file_manager(&cwd) {
             eprintln!("{}: {}", "Failed to reveal directory".red().bold(), e);
+            had_error = true;
         }
+    }
+
+    if had_error {
+        std::process::exit(1);
     }
 }
 
@@ -820,6 +847,44 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+    }
+
+    #[test]
+    fn test_cli_parses_open_https_and_http_flags() {
+        let default_open = Cli::try_parse_from(["portly", "open", "3000"]).unwrap();
+        assert!(matches!(
+            default_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: false
+            })
+        ));
+
+        let https_open = Cli::try_parse_from(["portly", "open", "3000", "--https"]).unwrap();
+        assert!(matches!(
+            https_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: true,
+                http: false
+            })
+        ));
+
+        let http_open = Cli::try_parse_from(["portly", "open", "3000", "--http"]).unwrap();
+        assert!(matches!(
+            http_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: true
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["portly", "open", "3000", "--https", "--http"]).is_err(),
+            "--https and --http must conflict"
+        );
     }
 
     #[test]
