@@ -187,6 +187,45 @@ fn resolve_macos_cwd_via_lsof(pid: u32) -> Result<String, CoreError> {
     )))
 }
 
+pub fn is_process_running_impl(pid: u32) -> bool {
+    let Ok(target_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
+    }
+
+    // Query XNU directly with arg=1 (findzomb=1) so unreaped zombie processes
+    // are returned with pbi_status == SZOMB and treated as exited instead of
+    // falling through to kill(pid, 0) (which returns 0 for zombies).
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let expected_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: target_pid is verified > 0, and info is a valid writable buffer of expected_size bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            target_pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            expected_size,
+        )
+    };
+    if ret == expected_size {
+        // SAFETY: proc_pidinfo wrote a full proc_bsdinfo struct into info.
+        let info = unsafe { info.assume_init() };
+        return info.pbi_status != libc::SZOMB;
+    }
+
+    // Fallback to kill(pid, 0) if proc_pidinfo cannot inspect the process (e.g. sandbox/EPERM).
+    // SAFETY: target_pid is verified > 0 and <= i32::MAX, and signal 0 sends no signal.
+    let kill_ret = unsafe { libc::kill(target_pid, 0) };
+    if kill_ret == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
     crate::killer::validate_pid(pid)?;
     let target_pid = libc::pid_t::try_from(pid).map_err(|_| CoreError::InvalidPid {
@@ -267,4 +306,38 @@ pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
         .map_err(|e| CoreError::ActionFailed(format!("Failed to open Terminal: {e}")))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_is_process_running_impl_current_invalid_and_zombie() {
+        assert!(is_process_running_impl(std::process::id()));
+        assert!(!is_process_running_impl(0));
+        assert!(!is_process_running_impl(u32::MAX));
+
+        // Verify an unreaped zombie child is reported as not running.
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("failed to spawn sleep child");
+        let child_pid = child.id();
+        assert!(is_process_running_impl(child_pid));
+
+        terminate_process_impl(child_pid, true).expect("SIGKILL should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_process_running_impl(child_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !is_process_running_impl(child_pid),
+            "unreaped zombie child {child_pid} should be reported as not running"
+        );
+
+        let _ = child.wait();
+    }
 }

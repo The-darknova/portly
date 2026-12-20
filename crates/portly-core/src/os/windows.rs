@@ -152,6 +152,24 @@ pub fn resolve_process_info_impl(pid: u32) -> Result<ProcessInfo, CoreError> {
     })
 }
 
+pub fn is_process_running_impl(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    let mut sys = sysinfo::System::new();
+    let sys_pid = Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+    matches!(
+        sys.process(sys_pid),
+        Some(process)
+            if !matches!(
+                process.status(),
+                sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+            )
+    )
+}
+
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
     crate::killer::validate_pid(pid)?;
     let mut cmd = Command::new("taskkill");
@@ -160,11 +178,26 @@ pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
         cmd.arg("/F");
     }
 
-    let status = cmd.status()?;
-    if status.success() {
-        Ok(())
-    } else {
+    let output = cmd.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lower = combined.to_lowercase();
+    if output.status.code() == Some(128) || lower.contains("not found") {
+        Err(CoreError::ProcessNotFound(pid))
+    } else if lower.contains("access is denied") || lower.contains("denied") {
         Err(CoreError::PermissionDenied(pid))
+    } else {
+        Err(CoreError::TerminationFailed {
+            pid,
+            reason: combined.trim().to_string(),
+        })
     }
 }
 

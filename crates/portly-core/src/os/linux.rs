@@ -317,6 +317,44 @@ fn identify_well_known_system_service(port: u16) -> (Option<String>, Option<Stri
     }
 }
 
+/// Extracts the single-character process state from `/proc/<pid>/stat`,
+/// safely handling process names containing spaces or parentheses.
+pub(crate) fn parse_proc_stat_state(stat_line: &str) -> Option<char> {
+    let rparen = stat_line.rfind(')')?;
+    stat_line[rparen + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+pub fn is_process_running_impl(pid: u32) -> bool {
+    let Ok(target_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if target_pid <= 0 {
+        return false;
+    }
+
+    // Check /proc/<pid>/stat first so zombie ('Z') or dead ('X'/'x') processes
+    // are treated as exited (their sockets and resources are already released
+    // even when their parent has not called waitpid yet).
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(state) = parse_proc_stat_state(&stat) {
+            return !matches!(state, 'Z' | 'X' | 'x');
+        }
+    }
+
+    // Fallback to kill(pid, 0) for processes hidden by hidepid or race windows.
+    // SAFETY: target_pid is verified > 0 and <= i32::MAX, and signal 0 sends no signal.
+    let ret = unsafe { libc::kill(target_pid, 0) };
+    if ret == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 const TRUSTED_KILL_PATHS: &[&str] = &["/usr/bin/kill", "/bin/kill"];
 const TRUSTED_PKEXEC_PATHS: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec"];
 
@@ -496,6 +534,24 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_parse_proc_stat_state_handles_spaces_parens_and_zombie() {
+        assert_eq!(parse_proc_stat_state("1234 (node) S 1 1234"), Some('S'));
+        assert_eq!(
+            parse_proc_stat_state("5678 (Web Content (1)) Z 1 5678"),
+            Some('Z')
+        );
+        assert_eq!(parse_proc_stat_state("9999 (worker) X 1 9999"), Some('X'));
+        assert_eq!(parse_proc_stat_state("malformed"), None);
+    }
+
+    #[test]
+    fn test_is_process_running_impl_current_and_invalid_pids() {
+        assert!(is_process_running_impl(std::process::id()));
+        assert!(!is_process_running_impl(0));
+        assert!(!is_process_running_impl(u32::MAX));
+    }
 
     struct TempDirGuard(PathBuf);
 

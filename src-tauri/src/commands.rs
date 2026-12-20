@@ -39,6 +39,24 @@ pub async fn detect_conflicts() -> Result<Vec<PortConflict>, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn terminate_authorized_pid(req: KillRequest) -> Result<(), String> {
+    match portly_core::killer::terminate_process(req.pid, req.force) {
+        Ok(()) => Ok(()),
+        Err(portly_core::CoreError::PermissionDenied(_)) if req.escalate => {
+            portly_core::killer::terminate_with_elevation(req.pid, req.force)
+                .map_err(|e| e.to_string())
+        }
+        Err(portly_core::CoreError::StillRunning {
+            pid,
+            signal,
+            waited_ms,
+        }) if !req.force => Err(format!(
+            "Process {pid} is still running after {signal} (waited {waited_ms}ms). Retry with Force (SIGKILL)."
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
     portly_core::killer::validate_pid(req.pid).map_err(|e| e.to_string())?;
 
@@ -50,18 +68,7 @@ pub(crate) fn kill_process_blocking(req: KillRequest) -> Result<(), String> {
         ));
     }
 
-    if req.escalate {
-        portly_core::killer::terminate_with_elevation(req.pid, req.force).map_err(|e| e.to_string())
-    } else {
-        match portly_core::killer::terminate_process(req.pid, req.force) {
-            Ok(()) => Ok(()),
-            Err(portly_core::CoreError::PermissionDenied(_)) => {
-                portly_core::killer::terminate_with_elevation(req.pid, req.force)
-                    .map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
+    terminate_authorized_pid(req)
 }
 
 #[tauri::command]
@@ -230,6 +237,64 @@ mod tests {
         );
 
         let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_authorized_pid_does_not_escalate_on_not_found_or_still_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("failed to spawn short-lived child");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        for escalate in [false, true] {
+            let err = terminate_authorized_pid(KillRequest {
+                pid: exited_pid,
+                force: false,
+                escalate,
+            })
+            .expect_err("exited PID must fail without escalating");
+            assert!(
+                err.contains("Process not found"),
+                "expected Process not found for escalate={escalate}, got: {err}"
+            );
+        }
+
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn SIGTERM-ignoring child");
+        let child_pid = child.id();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("failed to read ready line");
+        assert_eq!(ready.trim(), "ready");
+
+        let err = terminate_authorized_pid(KillRequest {
+            pid: child_pid,
+            force: false,
+            escalate: true,
+        })
+        .expect_err("SIGTERM-ignoring child must fail without escalating");
+        assert!(
+            err.contains("still running") && err.contains("Force"),
+            "expected StillRunning with Force hint, got: {err}"
+        );
+        assert!(child.try_wait().expect("poll child").is_none());
+
+        terminate_authorized_pid(KillRequest {
+            pid: child_pid,
+            force: true,
+            escalate: false,
+        })
+        .expect("force=true must terminate SIGTERM-ignoring child");
         let _ = child.wait();
     }
 }
