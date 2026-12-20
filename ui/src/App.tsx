@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Activity, AlertCircle, Moon, Settings, Sun } from "lucide-react";
 import {
+  ContainerInfo,
   isWebPort,
   ListeningSocket,
   PortConflict,
@@ -442,6 +443,25 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStopContainer = async (container: ContainerInfo, force: boolean) => {
+    try {
+      if (isTauri) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("stop_container", {
+          req: {
+            runtime: container.runtime,
+            container_id: container.id,
+            force,
+          },
+        });
+      }
+      setTimeout(fetchSockets, 500);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      alert(`Failed to stop container: ${msg}`);
+    }
+  };
+
   const conflictSocketKeys = useMemo(() => {
     const set = new Set<string>();
     for (const c of conflicts) {
@@ -506,7 +526,13 @@ export const App: React.FC = () => {
       const nameMatch = s.process_name?.toLowerCase().includes(q) ?? false;
       const pidMatch = s.pid?.toString().includes(q) ?? false;
       const cwdMatch = s.cwd?.toLowerCase().includes(q) ?? false;
-      return portMatch || nameMatch || pidMatch || cwdMatch;
+      const containerMatch = s.container
+        ? s.container.name.toLowerCase().includes(q) ||
+          s.container.id.toLowerCase().includes(q) ||
+          s.container.runtime.toLowerCase().includes(q) ||
+          (s.container.image?.toLowerCase().includes(q) ?? false)
+        : false;
+      return portMatch || nameMatch || pidMatch || cwdMatch || containerMatch;
     });
   }, [sockets, activeFilter, conflictSocketKeys, query]);
 
@@ -623,6 +649,7 @@ export const App: React.FC = () => {
           onOpenFolder={handleOpenFolder}
           onOpenEditor={handleOpenEditor}
           onKill={handleKill}
+          onStopContainer={handleStopContainer}
         />
       </main>
 

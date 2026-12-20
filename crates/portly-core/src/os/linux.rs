@@ -134,6 +134,7 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
 
     let mut udp_snapshot = load_proc_net_udp_snapshot();
     let uid_map = build_uid_to_username_map();
+    let container_registry = crate::container::ContainerRegistry::discover();
 
     with_refreshed_system(|sys| {
         let mut proc_cache: HashMap<u32, Option<ProcessInfo>> = HashMap::new();
@@ -186,6 +187,9 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
             let mut memory_bytes = None;
             let mut cpu_usage = None;
 
+            let container =
+                container_registry.find_for_socket(protocol, &local_addr, local_port, pid);
+
             if let Some(p) = pid {
                 let info_opt = proc_cache
                     .entry(p)
@@ -204,6 +208,10 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
                     memory_bytes = Some(info.memory_bytes);
                     cpu_usage = Some(info.cpu_usage);
                 }
+            } else if let Some(ref c) = container {
+                proc_name = Some(c.name.clone());
+                user = Some(c.runtime.to_string());
+                is_elevated = false;
             } else {
                 // PID could not be inspected due to unprivileged access on root-owned socket
                 let (known_name, known_user) = identify_well_known_system_service(local_port);
@@ -227,6 +235,7 @@ fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreErro
                 process_tree,
                 memory_bytes,
                 cpu_usage,
+                container,
             });
         }
 

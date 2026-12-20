@@ -1,5 +1,5 @@
 use portly_core::socket::{ListeningSocket, PortConflict};
-use portly_core::CliLinkStatus;
+use portly_core::{CliLinkStatus, ContainerRuntime};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -7,6 +7,13 @@ pub struct KillRequest {
     pub pid: u32,
     pub force: bool,
     pub escalate: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopContainerRequest {
+    pub runtime: ContainerRuntime,
+    pub container_id: String,
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +83,16 @@ pub async fn kill_process(req: KillRequest) -> Result<(), String> {
     tokio::task::spawn_blocking(move || kill_process_blocking(req))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn stop_container(req: StopContainerRequest) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        portly_core::stop_container(req.runtime, &req.container_id, req.force)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

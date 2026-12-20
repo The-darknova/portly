@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod cli_link;
 pub mod config;
+pub mod container;
 pub mod error;
 pub mod killer;
 pub mod os;
@@ -14,6 +15,7 @@ pub use config::{
     get_config_path, load_config, load_config_at, save_config, save_config_at, set_theme,
     update_config, update_config_at, PortlyConfig, Theme,
 };
+pub use container::{stop_container, ContainerInfo, ContainerRegistry, ContainerRuntime};
 pub use error::CoreError;
 pub use process::{build_process_tree, ProcessAncestor, ProcessInfo};
 pub use socket::{
@@ -244,6 +246,7 @@ mod tests {
             }],
             memory_bytes: Some(1024 * 1024),
             cpu_usage: Some(0.5),
+            container: None,
         };
         let s2 = ListeningSocket {
             protocol: Protocol::Tcp,
@@ -263,6 +266,7 @@ mod tests {
             }],
             memory_bytes: Some(2 * 1024 * 1024),
             cpu_usage: Some(1.0),
+            container: None,
         };
         let conflicts = detect_port_conflicts(&[s1, s2]);
         assert_eq!(conflicts.len(), 1);

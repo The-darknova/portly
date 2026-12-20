@@ -9,8 +9,9 @@ import {
   ChevronDown,
   GitBranch,
   ArrowRight,
+  Box,
 } from "lucide-react";
-import { ListeningSocket, ProcessAncestor } from "../types";
+import { ContainerInfo, ListeningSocket, ProcessAncestor } from "../types";
 import { QuickActions } from "./QuickActions";
 
 interface PortTableProps {
@@ -22,6 +23,7 @@ interface PortTableProps {
   onOpenFolder: (path: string) => void;
   onOpenEditor: (path: string) => void;
   onKill: (pid: number, force: boolean, escalate: boolean) => Promise<void>;
+  onStopContainer: (container: ContainerInfo, force: boolean) => Promise<void>;
 }
 
 function formatMemoryMb(bytes: number | null | undefined): string | null {
@@ -44,6 +46,7 @@ export const PortTable: React.FC<PortTableProps> = ({
   onOpenFolder,
   onOpenEditor,
   onKill,
+  onStopContainer,
 }) => {
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
@@ -177,7 +180,22 @@ export const PortTable: React.FC<PortTableProps> = ({
                   {/* Process Name + Memory RSS (MB) & CPU% */}
                   <td className="py-3 px-3 font-medium text-slate-900 dark:text-slate-200">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {socket.process_name ? (
+                      {socket.container ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/60 text-sky-800 dark:text-sky-300 text-xs font-mono"
+                          title={`${socket.container.runtime} container ${socket.container.id}${
+                            socket.container.image ? ` (${socket.container.image})` : ""
+                          }`}
+                        >
+                          <Box className="w-3 h-3 shrink-0" />
+                          <span className="uppercase text-[10px] font-bold">
+                            {socket.container.runtime}
+                          </span>
+                          <span className="truncate max-w-[140px]">
+                            {socket.container.name}
+                          </span>
+                        </span>
+                      ) : socket.process_name ? (
                         <span
                           className="truncate max-w-[140px]"
                           title={socket.process_path || socket.process_name}
@@ -273,6 +291,7 @@ export const PortTable: React.FC<PortTableProps> = ({
                       onOpenFolder={onOpenFolder}
                       onOpenEditor={onOpenEditor}
                       onKill={onKill}
+                      onStopContainer={onStopContainer}
                     />
                   </td>
                 </tr>
