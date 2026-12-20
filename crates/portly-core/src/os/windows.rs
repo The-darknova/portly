@@ -1,12 +1,21 @@
 use crate::error::CoreError;
+use crate::os::format_tcp_state;
 use crate::process::{build_sysinfo_process_tree, with_refreshed_system, ProcessInfo};
 use crate::socket::{ListeningSocket, Protocol};
-use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
+use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 use std::path::Path;
 use std::process::Command;
 use sysinfo::{Pid, ProcessesToUpdate, Users};
 
 pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(false)
+}
+
+pub fn scan_all_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> {
+    scan_sockets_impl(true)
+}
+
+fn scan_sockets_impl(include_all: bool) -> Result<Vec<ListeningSocket>, CoreError> {
     let af_flags = AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6;
     let proto_flags = ProtocolFlags::TCP | ProtocolFlags::UDP;
 
@@ -22,22 +31,21 @@ pub fn scan_listening_sockets_impl() -> Result<Vec<ListeningSocket>, CoreError> 
         for s in sockets {
             let (protocol, local_addr, local_port, state_str) = match s.protocol_socket_info {
                 ProtocolSocketInfo::Tcp(tcp) => {
-                    let state_str = format!("{:?}", tcp.state);
-                    if state_str != "Listen" {
+                    if !include_all && tcp.state != TcpState::Listen {
                         continue;
                     }
                     (
                         Protocol::Tcp,
                         tcp.local_addr.to_string(),
                         tcp.local_port,
-                        "LISTEN".to_string(),
+                        format_tcp_state(tcp.state).to_string(),
                     )
                 }
                 ProtocolSocketInfo::Udp(udp) => (
                     Protocol::Udp,
                     udp.local_addr.to_string(),
                     udp.local_port,
-                    "LISTEN".to_string(),
+                    "UNCONN".to_string(),
                 ),
             };
 
@@ -163,22 +171,57 @@ pub fn resolve_process_info_impl(pid: u32) -> Result<ProcessInfo, CoreError> {
     })
 }
 
+pub fn is_process_running_impl(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    let mut sys = sysinfo::System::new();
+    let sys_pid = Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+    matches!(
+        sys.process(sys_pid),
+        Some(process)
+            if !matches!(
+                process.status(),
+                sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+            )
+    )
+}
+
 pub fn terminate_process_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
     let mut cmd = Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string()]);
     if force {
         cmd.arg("/F");
     }
 
-    let status = cmd.status()?;
-    if status.success() {
-        Ok(())
-    } else {
+    let output = cmd.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lower = combined.to_lowercase();
+    if output.status.code() == Some(128) || lower.contains("not found") {
+        Err(CoreError::ProcessNotFound(pid))
+    } else if lower.contains("access is denied") || lower.contains("denied") {
         Err(CoreError::PermissionDenied(pid))
+    } else {
+        Err(CoreError::TerminationFailed {
+            pid,
+            reason: combined.trim().to_string(),
+        })
     }
 }
 
 pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreError> {
+    crate::killer::validate_pid(pid)?;
     let flag = if force { "/F " } else { "" };
     let args = format!("{flag}/PID {pid}");
     let ps_cmd = format!("Start-Process taskkill -ArgumentList '{args}' -Verb RunAs -Wait");
@@ -197,38 +240,61 @@ pub fn terminate_with_elevation_impl(pid: u32, force: bool) -> Result<(), CoreEr
     }
 }
 
-pub fn open_terminal_in_path_impl(path: &Path) -> Result<(), CoreError> {
+fn spawn_windows_terminal(term: &str, path: &Path, path_str: &str) -> bool {
+    let escaped_ps = path_str.replace('\'', "''");
+    match term.to_ascii_lowercase().as_str() {
+        "wt" | "wt.exe" => Command::new("wt.exe")
+            .args(["-d", path_str])
+            .spawn()
+            .is_ok(),
+        "powershell" | "powershell.exe" => Command::new("powershell.exe")
+            .args([
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{escaped_ps}'"),
+            ])
+            .spawn()
+            .is_ok(),
+        "pwsh" | "pwsh.exe" => Command::new("pwsh.exe")
+            .args([
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{escaped_ps}'"),
+            ])
+            .spawn()
+            .is_ok(),
+        "cmd" | "cmd.exe" => Command::new("cmd.exe")
+            .args(["/K", &format!("cd /d \"{path_str}\"")])
+            .spawn()
+            .is_ok(),
+        _ => which::which(term).is_ok() && Command::new(term).current_dir(path).spawn().is_ok(),
+    }
+}
+
+pub fn open_terminal_in_path_impl(
+    path: &Path,
+    preferred_terminal: Option<&str>,
+) -> Result<(), CoreError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| CoreError::ActionFailed("Invalid path string".to_string()))?;
 
-    // Try Windows Terminal (wt.exe) first
-    if Command::new("wt.exe")
-        .args(["-d", path_str])
-        .spawn()
-        .is_ok()
+    if let Some(pref) = preferred_terminal
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
     {
-        return Ok(());
+        if spawn_windows_terminal(pref, path, path_str) {
+            return Ok(());
+        }
     }
 
-    // Try PowerShell
-    if Command::new("powershell.exe")
-        .args([
-            "-NoExit",
-            "-Command",
-            &format!("Set-Location -LiteralPath '{path_str}'"),
-        ])
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
+    for fallback in ["wt.exe", "powershell.exe", "cmd.exe"] {
+        if spawn_windows_terminal(fallback, path, path_str) {
+            return Ok(());
+        }
     }
 
-    // Fallback to CMD
-    Command::new("cmd.exe")
-        .args(["/K", &format!("cd /d \"{path_str}\"")])
-        .spawn()
-        .map_err(|e| CoreError::ActionFailed(format!("Failed to spawn command prompt: {e}")))?;
-
-    Ok(())
+    Err(CoreError::ActionFailed(
+        "No supported terminal emulator found".to_string(),
+    ))
 }

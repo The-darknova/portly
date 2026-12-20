@@ -15,6 +15,7 @@ sysinfo.workspace = true
 netstat2.workspace = true
 which.workspace = true
 dirs.workspace = true
+fs4.workspace = true
 toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -30,5 +31,5 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -25,6 +25,10 @@ pub enum Commands {
         /// Filter by protocol (tcp or udp)
         #[arg(short, long)]
         proto: Option<String>,
+
+        /// Include connected UDP client sockets and non-listening TCP sockets
+        #[arg(short, long)]
+        all: bool,
     },
     /// Continuously watch active listening ports in the terminal
     Watch {
@@ -60,8 +64,12 @@ pub enum Commands {
         port: Option<u16>,
 
         /// Use HTTPS instead of HTTP
-        #[arg(long)]
+        #[arg(long, conflicts_with = "http")]
         https: bool,
+
+        /// Use HTTP even when use_https is enabled in config
+        #[arg(long, conflicts_with = "https")]
+        http: bool,
     },
     /// Display or open working directory of process listening on port
     Cwd {
@@ -117,7 +125,10 @@ pub enum ConfigAction {
     /// Set default polling refresh interval in seconds
     SetRefresh { interval: u64 },
     /// Set default HTTPS usage (true/false)
-    SetHttps { enabled: bool },
+    SetHttps {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Pin a port to the top of the list
     Pin { port: u16 },
     /// Unpin a port
@@ -125,9 +136,12 @@ pub enum ConfigAction {
 }
 
 pub fn execute_cli_command(cli: Cli) {
-    match cli.command.unwrap_or(Commands::List { proto: None }) {
-        Commands::List { proto } => {
-            handle_list(cli.json, proto);
+    match cli.command.unwrap_or(Commands::List {
+        proto: None,
+        all: false,
+    }) {
+        Commands::List { proto, all } => {
+            handle_list(cli.json, proto, all);
         }
         Commands::Watch { interval, proto } => {
             handle_watch(interval, proto);
@@ -142,8 +156,8 @@ pub fn execute_cli_command(cli: Cli) {
         } => {
             handle_kill(port, force, escalate);
         }
-        Commands::Open { port, https } => {
-            handle_open(port, https);
+        Commands::Open { port, https, http } => {
+            handle_open(port, https, http);
         }
         Commands::Cwd {
             port,
@@ -334,8 +348,13 @@ fn print_cli_link_status(status: &portly_core::CliLinkStatus, json: bool) {
     println!("{}", status.message);
 }
 
-pub fn handle_list(json: bool, proto_filter: Option<String>) {
-    let sockets = match portly_core::os::scan_listening_sockets_impl() {
+pub fn handle_list(json: bool, proto_filter: Option<String>, include_all: bool) {
+    let scan_res = if include_all {
+        portly_core::os::scan_all_sockets_impl()
+    } else {
+        portly_core::os::scan_listening_sockets_impl()
+    };
+    let sockets = match scan_res {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{}: {}", "Error scanning sockets".red().bold(), e);
@@ -372,7 +391,7 @@ pub fn handle_watch(interval_secs: u64, proto_filter: Option<String>) {
             "Portly Live Monitor".green().bold(),
             interval_secs
         );
-        handle_list(false, proto_filter.clone());
+        handle_list(false, proto_filter.clone(), false);
         sleep(Duration::from_secs(interval_secs.max(1)));
     }
 }
@@ -468,6 +487,21 @@ pub fn handle_conflicts(json: bool) {
     }
 }
 
+fn terminate_target_pid(
+    pid: u32,
+    force: bool,
+    escalate: bool,
+) -> Result<(), portly_core::CoreError> {
+    match portly_core::killer::terminate_process(pid, force) {
+        Ok(()) => Ok(()),
+        Err(portly_core::CoreError::PermissionDenied(_)) if escalate => {
+            println!("Unprivileged termination denied. Retrying with elevation...");
+            portly_core::killer::terminate_with_elevation(pid, force)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     let sockets = match portly_core::os::scan_listening_sockets_impl() {
         Ok(s) => s,
@@ -520,6 +554,11 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         std::process::exit(1);
     };
 
+    if let Err(e) = portly_core::killer::validate_pid(pid) {
+        eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
+        std::process::exit(1);
+    }
+
     println!(
         "Terminating process {} (PID: {}) on port {}...",
         sock.process_name.as_deref().unwrap_or("unknown").bold(),
@@ -527,17 +566,40 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
         port.to_string().green()
     );
 
-    let res = if escalate {
-        portly_core::killer::terminate_with_elevation(pid, force)
-    } else {
-        portly_core::killer::terminate_process(pid, force).or_else(|_| {
-            println!("Unprivileged termination failed. Retrying with elevation...");
-            portly_core::killer::terminate_with_elevation(pid, force)
-        })
-    };
-
-    match res {
-        Ok(_) => println!("{}", "Process terminated successfully.".green().bold()),
+    match terminate_target_pid(pid, force, escalate) {
+        Ok(()) => println!("{}", "Process terminated successfully.".green().bold()),
+        Err(portly_core::CoreError::StillRunning {
+            pid,
+            signal,
+            waited_ms,
+        }) => {
+            if force {
+                eprintln!(
+                    "{}: Process {} is still running after {} (waited {}ms).",
+                    "Failed to terminate process".red().bold(),
+                    pid,
+                    signal,
+                    waited_ms
+                );
+            } else {
+                eprintln!(
+                    "{}: Process {} is still running after {} (waited {}ms). Retry with --force (-f) to send SIGKILL.",
+                    "Failed to terminate process".red().bold(),
+                    pid,
+                    signal,
+                    waited_ms
+                );
+            }
+            std::process::exit(1);
+        }
+        Err(portly_core::CoreError::PermissionDenied(pid)) => {
+            eprintln!(
+                "{}: Permission denied when terminating PID {}. Retry with --escalate (-e) to use elevated privileges.",
+                "Failed to terminate process".red().bold(),
+                pid
+            );
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("{}: {}", "Failed to terminate process".red().bold(), e);
             std::process::exit(1);
@@ -545,7 +607,7 @@ pub fn handle_kill(port: u16, force: bool, escalate: bool) {
     }
 }
 
-pub fn handle_open(port: Option<u16>, https: bool) {
+pub fn handle_open(port: Option<u16>, https: bool, http: bool) {
     let target_port = match port {
         Some(p) => p,
         None => {
@@ -597,11 +659,19 @@ pub fn handle_open(port: Option<u16>, https: bool) {
         }
     }
 
-    println!(
-        "Opening port {} in default browser...",
-        target_port.to_string().green().bold()
-    );
-    if let Err(e) = portly_core::actions::open_in_browser(target_port, https) {
+    let protocol_override = if https {
+        Some("https")
+    } else if http {
+        Some("http")
+    } else {
+        None
+    };
+    let cfg = portly_core::load_config();
+    let use_https = portly_core::actions::resolve_use_https(protocol_override, cfg.use_https);
+    let url = portly_core::actions::build_browser_url(target_port, use_https);
+
+    println!("Opening {} in default browser...", url.green().bold());
+    if let Err(e) = portly_core::actions::open_in_browser(target_port, use_https) {
         eprintln!("{}: {}", "Failed to open browser".red().bold(), e);
         std::process::exit(1);
     }
@@ -638,22 +708,37 @@ pub fn handle_cwd(port: u16, terminal: bool, editor: bool, reveal: bool) {
 
     println!("Working directory: {}", cwd.cyan().bold());
 
+    let cfg = portly_core::load_config();
+    let mut had_error = false;
+
     if terminal {
-        if let Err(e) = portly_core::actions::open_directory_in_terminal(&cwd) {
+        if let Err(e) = portly_core::actions::open_directory_in_terminal(
+            &cwd,
+            cfg.preferred_terminal.as_deref(),
+        ) {
             eprintln!("{}: {}", "Failed to open terminal".red().bold(), e);
+            had_error = true;
         }
     }
 
     if editor {
-        if let Err(e) = portly_core::actions::open_directory_in_editor(&cwd, None) {
+        if let Err(e) =
+            portly_core::actions::open_directory_in_editor(&cwd, cfg.preferred_editor.as_deref())
+        {
             eprintln!("{}: {}", "Failed to open code editor".red().bold(), e);
+            had_error = true;
         }
     }
 
     if reveal {
         if let Err(e) = portly_core::actions::open_directory_in_file_manager(&cwd) {
             eprintln!("{}: {}", "Failed to reveal directory".red().bold(), e);
+            had_error = true;
         }
+    }
+
+    if had_error {
+        std::process::exit(1);
     }
 }
 
@@ -693,6 +778,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
         .apply_modifier(UTF8_ROUND_CORNERS)
         .set_header(vec![
             Cell::new("Proto").fg(Color::Cyan),
+            Cell::new("State").fg(Color::DarkCyan),
             Cell::new("Port").fg(Color::Green),
             Cell::new("Process").fg(Color::Yellow),
             Cell::new("PID").fg(Color::Magenta),
@@ -703,6 +789,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
     for s in sockets {
         let proto = format!("{:?}", s.protocol).to_uppercase();
+        let state = s.state.as_str();
         let port = s.local_port.to_string();
         let process_display = format_process_column(s);
         let pid = s
@@ -721,6 +808,7 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 
         table.add_row(Row::from(vec![
             Cell::new(proto),
+            Cell::new(state).fg(Color::DarkCyan),
             Cell::new(port).fg(Color::Green),
             Cell::new(process_display).fg(Color::Yellow),
             Cell::new(pid).fg(Color::Magenta),
@@ -734,11 +822,11 @@ pub fn render_table(sockets: &[ListeningSocket]) {
 }
 
 pub fn handle_config(action: Option<ConfigAction>, json: bool) {
-    let mut config = portly_core::load_config();
     let config_path = portly_core::get_config_path();
 
     match action.unwrap_or(ConfigAction::Show) {
         ConfigAction::Show => {
+            let config = portly_core::load_config();
             if json {
                 println!(
                     "{}",
@@ -783,24 +871,27 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             println!("{}", config_path.display());
         }
         ConfigAction::SetEditor { editor } => {
-            config.preferred_editor = Some(editor.clone());
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.preferred_editor = Some(editor.clone());
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
             println!("Preferred editor updated to: {}", editor.green().bold());
         }
         ConfigAction::SetTerminal { terminal } => {
-            config.preferred_terminal = Some(terminal.clone());
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.preferred_terminal = Some(terminal.clone());
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
             println!("Preferred terminal updated to: {}", terminal.green().bold());
         }
         ConfigAction::SetRefresh { interval } => {
-            config.auto_refresh_secs = interval;
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.auto_refresh_secs = interval;
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -810,8 +901,9 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             );
         }
         ConfigAction::SetHttps { enabled } => {
-            config.use_https = enabled;
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.use_https = enabled;
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -821,18 +913,20 @@ pub fn handle_config(action: Option<ConfigAction>, json: bool) {
             );
         }
         ConfigAction::Pin { port } => {
-            if !config.pinned_ports.contains(&port) {
-                config.pinned_ports.push(port);
-                if let Err(e) = portly_core::save_config(&config) {
-                    eprintln!("{}: {}", "Failed to save config".red().bold(), e);
-                    std::process::exit(1);
+            if let Err(e) = portly_core::update_config(|cfg| {
+                if !cfg.pinned_ports.contains(&port) {
+                    cfg.pinned_ports.push(port);
                 }
+            }) {
+                eprintln!("{}: {}", "Failed to save config".red().bold(), e);
+                std::process::exit(1);
             }
             println!("Pinned port {}", port.to_string().green().bold());
         }
         ConfigAction::Unpin { port } => {
-            config.pinned_ports.retain(|&p| p != port);
-            if let Err(e) = portly_core::save_config(&config) {
+            if let Err(e) = portly_core::update_config(|cfg| {
+                cfg.pinned_ports.retain(|&p| p != port);
+            }) {
                 eprintln!("{}: {}", "Failed to save config".red().bold(), e);
                 std::process::exit(1);
             }
@@ -869,6 +963,113 @@ mod tests {
 
         let gui_cli = Cli::try_parse_from(["portly", "gui"]).unwrap();
         assert!(matches!(gui_cli.command, Some(Commands::Gui)));
+
+        let list_all_cli = Cli::try_parse_from(["portly", "list", "--proto", "udp", "--all"])
+            .expect("parse list --all");
+        assert!(matches!(
+            list_all_cli.command,
+            Some(Commands::List {
+                proto: Some(ref p),
+                all: true
+            }) if p == "udp"
+        ));
+    }
+
+    #[test]
+    fn test_cli_parses_open_https_and_http_flags() {
+        let default_open = Cli::try_parse_from(["portly", "open", "3000"]).unwrap();
+        assert!(matches!(
+            default_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: false
+            })
+        ));
+
+        let https_open = Cli::try_parse_from(["portly", "open", "3000", "--https"]).unwrap();
+        assert!(matches!(
+            https_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: true,
+                http: false
+            })
+        ));
+
+        let http_open = Cli::try_parse_from(["portly", "open", "3000", "--http"]).unwrap();
+        assert!(matches!(
+            http_open.command,
+            Some(Commands::Open {
+                port: Some(3000),
+                https: false,
+                http: true
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["portly", "open", "3000", "--https", "--http"]).is_err(),
+            "--https and --http must conflict"
+        );
+    }
+
+    #[test]
+    fn test_cli_command_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_cli_parses_config_set_https_and_rejects_invalid_values() {
+        let enable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "true"]).expect("parse true");
+        assert!(matches!(
+            enable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: true })
+            })
+        ));
+
+        let disable_cli =
+            Cli::try_parse_from(["portly", "config", "set-https", "false"]).expect("parse false");
+        assert!(matches!(
+            disable_cli.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::SetHttps { enabled: false })
+            })
+        ));
+
+        let missing_err = Cli::try_parse_from(["portly", "config", "set-https"])
+            .expect_err("missing value for set-https must fail");
+        assert_eq!(
+            missing_err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let invalid_err = Cli::try_parse_from(["portly", "config", "set-https", "notabool"])
+            .expect_err("invalid boolean for set-https must fail");
+        assert_eq!(invalid_err.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_cli_parses_and_generates_completions() {
+        let completions_cli =
+            Cli::try_parse_from(["portly", "completions", "bash"]).expect("parse completions bash");
+        assert!(matches!(
+            completions_cli.command,
+            Some(Commands::Completions {
+                shell: clap_complete::Shell::Bash
+            })
+        ));
+
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        clap_complete::generate(clap_complete::Shell::Bash, &mut cmd, "portly", &mut buf);
+        let script = String::from_utf8(buf).expect("completion output should be valid UTF-8");
+        assert!(!script.is_empty(), "completion script should not be empty");
+        assert!(
+            script.contains("set-https"),
+            "completion script should include set-https subcommand"
+        );
     }
 
     #[test]
@@ -946,5 +1147,60 @@ mod tests {
         assert_eq!(json["container"]["name"], "web-app");
         assert_eq!(json["container"]["id"], "18472c5bfd07");
         assert_eq!(json["container"]["container_port"], 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_target_pid_does_not_escalate_on_missing_or_still_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        // Nonexistent PID must return ProcessNotFound without invoking elevation even when escalate=true.
+        let mut short_lived = Command::new("true")
+            .spawn()
+            .expect("failed to spawn short-lived child");
+        let exited_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        for escalate in [false, true] {
+            let err = terminate_target_pid(exited_pid, false, escalate)
+                .expect_err("exited PID must fail with ProcessNotFound");
+            assert!(
+                matches!(err, portly_core::CoreError::ProcessNotFound(p) if p == exited_pid),
+                "expected ProcessNotFound({exited_pid}) for escalate={escalate}, got: {err:?}"
+            );
+        }
+
+        // SIGTERM-ignoring process must report StillRunning without escalating, then yield to force=true.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn SIGTERM-ignoring child");
+        let child_pid = child.id();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("failed to read ready line");
+        assert_eq!(ready.trim(), "ready");
+
+        let err = terminate_target_pid(child_pid, false, false)
+            .expect_err("SIGTERM-ignoring child must fail with StillRunning");
+        assert!(
+            matches!(
+                err,
+                portly_core::CoreError::StillRunning {
+                    pid,
+                    signal: "SIGTERM",
+                    ..
+                } if pid == child_pid
+            ),
+            "expected StillRunning after SIGTERM, got: {err:?}"
+        );
+        assert!(child.try_wait().expect("poll child").is_none());
+
+        terminate_target_pid(child_pid, true, false)
+            .expect("force=true (SIGKILL) must terminate SIGTERM-ignoring child");
+        let _ = child.wait();
     }
 }
